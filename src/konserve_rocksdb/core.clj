@@ -11,6 +11,7 @@
             [superv.async :refer [go-try-]]
             [clj-rocksdb :as rocksdb]
             [taoensso.nippy :as nippy]
+            [clojure.java.io :as io]
             [clojure.string :as str])
   (:import (java.io ByteArrayInputStream Closeable)
            (java.util Arrays)
@@ -144,6 +145,11 @@
                 (go-try-
                  (swap! data assoc :value blob)))))
 
+;; A RocksDB database always has a CURRENT file. The directory alone says
+;; nothing: it can be empty, or hold something else.
+(defn- database-exists? [path]
+  (.exists (io/file path "CURRENT")))
+
 ;; The same physical keys `-keys` lists: everything but the `.meta` entry that
 ;; sits beside each blob.
 (defn- listed-key? [k]
@@ -225,13 +231,12 @@
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (reset! db (rocksdb/create-db path rocks-db-config)))))
   ;; `connect-default-store` asks the BACKING whether the store exists, then
-  ;; opens it (`-open-store`) or creates it (`-create-store`). A RocksDB
-  ;; database always has a CURRENT file, so that is the test. The
-  ;; `store/-store-exists?` multimethod below is a different function: it
-  ;; answers for the config, before there is a backing.
+  ;; opens it (`-open-store`) or creates it (`-create-store`). The
+  ;; `store/-store-exists?` multimethod below asks for a config, before there
+  ;; is a backing; both answer with `database-exists?`.
   (-store-exists? [_ env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (.exists (clojure.java.io/file path "CURRENT")))))
+                (go-try- (database-exists? path))))
   (-sync-store [_ env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (rocksdb/sync @db))))
@@ -360,8 +365,7 @@
   [{:keys [path] :as config} opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
-               ;; Check if store exists
-               (when-not (.exists (clojure.java.io/file path))
+               (when-not (database-exists? path)
                  (throw (ex-info (str "RocksDB store does not exist at path: " path)
                                  {:path path :config config})))
                (connect-rocksdb-store path))))
@@ -370,8 +374,7 @@
   [{:keys [path] :as config} opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
-               ;; Check if store already exists
-               (when (.exists (clojure.java.io/file path))
+               (when (database-exists? path)
                  (throw (ex-info (str "RocksDB store already exists at path: " path)
                                  {:path path :config config})))
                (connect-rocksdb-store path))))
@@ -380,8 +383,7 @@
   [{:keys [path] :as config} opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
-               ;; RocksDB store exists if the directory exists
-               (.exists (clojure.java.io/file path)))))
+               (database-exists? path))))
 
 (defmethod store/-delete-store :rocksdb
   [{:keys [path] :as config} opts]
