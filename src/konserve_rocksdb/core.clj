@@ -35,6 +35,21 @@
   (-release [_ env]
     (if (:sync? env) nil (go-try- nil))))
 
+;; `rocksdb/batch` with the same argument: the puts (alternating keys and
+;; values) and deletes land in one atomic write. Not `rocksdb/batch` itself:
+;; clj-rocksdb 0.1.36 gives each batch a `WriteOptions` it never closes, a
+;; native allocation per call, and every write and delete comes here.
+(defn- write-batch! [rdb {puts :put deletes :delete}]
+  (let [encode-key (:key-encoder rdb)
+        encode-val (:val-encoder rdb)]
+    (with-open [wb (WriteBatch.)
+                wo (WriteOptions.)]
+      (doseq [[k v] (partition 2 puts)]
+        (.put wb ^bytes (encode-key k) ^bytes (encode-val v)))
+      (doseq [k deletes]
+        (.delete wb ^bytes (encode-key k)))
+      (.write ^RocksDB (:db rdb) wo wb))))
+
 (defrecord RocksDBKV [store db key data]
   PBackingBlob
   (-sync [_ env]
@@ -86,9 +101,10 @@
                            (finally
                              ;; Whatever happened, this read is spent.
                              (swap! cache dissoc meta-key))))
-                       (do
-                         (rocksdb/put db meta-key new-meta)
-                         (rocksdb/put db key (:value @data)))))))))
+                       ;; One write, like the fenced one: as two puts, a delete
+                       ;; between them (`multi-dissoc` takes no per-key lock), or
+                       ;; a crash, left a value without its metadata.
+                       (write-batch! db {:put [meta-key new-meta key (:value @data)]})))))))
   (-close [_ env]
     (if (:sync? env) (reset! data {}) (go-try- (reset! data {}))))
   (-get-lock [_ env]
@@ -150,17 +166,6 @@
 (defn- database-exists? [path]
   (.exists (io/file path "CURRENT")))
 
-;; Deletes `ks` in one atomic write. Not `rocksdb/batch`: clj-rocksdb 0.1.36
-;; gives each batch a `WriteOptions` it never closes, a native allocation per
-;; call, and `-delete-blob` runs after every write to remove its backup.
-(defn- delete-entries! [rdb ks]
-  (let [encode (:key-encoder rdb)]
-    (with-open [wb (WriteBatch.)
-                wo (WriteOptions.)]
-      (doseq [k ks]
-        (.delete wb ^bytes (encode k)))
-      (.write ^RocksDB (:db rdb) wo wb))))
-
 ;; The same physical keys `-keys` lists: everything but the `.meta` entry that
 ;; sits beside each blob.
 (defn- listed-key? [k]
@@ -221,7 +226,7 @@
   ;; behind for good: no listing shows it, so nothing could reclaim it.
   (-delete-blob [_ store-key env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (delete-entries! @db [store-key (str store-key ".meta")]))))
+                (go-try- (write-batch! @db {:delete [store-key (str store-key ".meta")]}))))
   (-blob-exists? [_ store-key env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (rocksdb/get @db store-key))))
@@ -230,7 +235,7 @@
                 (go-try- (rocksdb/put @db to (rocksdb/get @db from)))))
   (-atomic-move [_ from to env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (rocksdb/batch @db {:put [to (rocksdb/get @db from)] :delete from}))))
+                (go-try- (write-batch! @db {:put [to (rocksdb/get @db from)] :delete [from]}))))
   (-migratable [_ _key _store-key env]
     (if (:sync? env) nil (go-try- nil)))
   (-migrate [_backing _migration-key _key-vec _serializer _read-handlers _write-handlers env]
@@ -288,7 +293,7 @@
                                         [store-key value
                                          (str store-key ".meta") {:header header :meta meta}])
                                       store-key-values)]
-                     (rocksdb/batch @db {:put puts})
+                     (write-batch! @db {:put puts})
                      ;; Return success map
                      (into {} (map (fn [[store-key _]] [store-key true]) store-key-values)))))))
 
@@ -308,7 +313,7 @@
                          deletes (mapcat (fn [store-key]
                                            [store-key (str store-key ".meta")])
                                          store-keys)]
-                     (delete-entries! @db deletes)
+                     (write-batch! @db {:delete deletes})
                      ;; Return map showing which keys existed
                      (into {} (map (fn [k] [k (contains? existing-keys k)]) store-keys)))))))
 
