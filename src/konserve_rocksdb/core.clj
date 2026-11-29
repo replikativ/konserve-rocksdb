@@ -15,7 +15,7 @@
             [clojure.string :as str])
   (:import (java.io ByteArrayInputStream Closeable)
            (java.util Arrays)
-           (org.rocksdb RocksDB RocksIterator)))
+           (org.rocksdb RocksDB RocksIterator WriteBatch WriteOptions)))
 
 (set! *warn-on-reflection* 1)
 
@@ -150,6 +150,17 @@
 (defn- database-exists? [path]
   (.exists (io/file path "CURRENT")))
 
+;; Deletes `ks` in one atomic write. Not `rocksdb/batch`: clj-rocksdb 0.1.36
+;; gives each batch a `WriteOptions` it never closes, a native allocation per
+;; call, and `-delete-blob` runs after every write to remove its backup.
+(defn- delete-entries! [rdb ks]
+  (let [encode (:key-encoder rdb)]
+    (with-open [wb (WriteBatch.)
+                wo (WriteOptions.)]
+      (doseq [k ks]
+        (.delete wb ^bytes (encode k)))
+      (.write ^RocksDB (:db rdb) wo wb))))
+
 ;; The same physical keys `-keys` lists: everything but the `.meta` entry that
 ;; sits beside each blob.
 (defn- listed-key? [k]
@@ -210,7 +221,7 @@
   ;; behind for good: no listing shows it, so nothing could reclaim it.
   (-delete-blob [_ store-key env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (rocksdb/batch @db {:delete [store-key (str store-key ".meta")]}))))
+                (go-try- (delete-entries! @db [store-key (str store-key ".meta")]))))
   (-blob-exists? [_ store-key env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (rocksdb/get @db store-key))))
@@ -297,7 +308,7 @@
                          deletes (mapcat (fn [store-key]
                                            [store-key (str store-key ".meta")])
                                          store-keys)]
-                     (rocksdb/batch @db {:delete deletes})
+                     (delete-entries! @db deletes)
                      ;; Return map showing which keys existed
                      (into {} (map (fn [k] [k (contains? existing-keys k)]) store-keys)))))))
 

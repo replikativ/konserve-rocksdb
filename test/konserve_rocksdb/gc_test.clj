@@ -97,8 +97,8 @@
             (doseq [key ks] (k/assoc store key 1 {:sync? true}))
             (testing "deleted and missing keys are all reported deleted, in more than one chunk"
               (let [calls (atom 0)
-                    orig rocksdb/batch]
-                (with-redefs [rocksdb/batch (fn [db m] (when (:delete m) (swap! calls inc)) (orig db m))]
+                    orig @#'konserve-rocksdb.core/delete-entries!]
+                (with-redefs [konserve-rocksdb.core/delete-entries! (fn [db ks] (swap! calls inc) (orig db ks))]
                   (is (= (set (concat ks missing))
                          (set (run (k/batch-dissoc store (concat ks missing) opts))))))
                 (is (= 2 @calls) "152 keys, chunks of 100"))
@@ -118,12 +118,13 @@
               (is (empty? (physical-keys store))))
             (testing "a failed chunk is reported failed and its keys stay"
               (doseq [key ks] (k/assoc store key 1 {:sync? true}))
-              (let [orig rocksdb/batch
+              (let [orig @#'konserve-rocksdb.core/delete-entries!
                     first-delete (atom true)
-                    e (with-redefs [rocksdb/batch (fn [db m]
-                                                    (if (and (:delete m) (compare-and-set! first-delete true false))
-                                                      (throw (ex-info "injected write failure" {}))
-                                                      (orig db m)))]
+                    e (with-redefs [konserve-rocksdb.core/delete-entries!
+                                    (fn [db ks]
+                                      (if (compare-and-set! first-delete true false)
+                                        (throw (ex-info "injected write failure" {}))
+                                        (orig db ks)))]
                         (try (run (k/batch-dissoc store ks opts)) nil
                              (catch Exception e e)))
                     {:keys [deleted failed]} (ex-data e)]
@@ -145,7 +146,7 @@
                 pages (atom 0)
                 multi-deletes (atom 0)
                 page-fn @#'konserve-rocksdb.core/key-page
-                batch-fn rocksdb/batch
+                delete-fn @#'konserve-rocksdb.core/delete-entries!
                 refuse (fn [what] (fn [& _] (throw (ex-info (str "sweep used " what) {}))))]
             (doseq [key ks] (k/assoc store key {:v key} {:sync? true}))
             (is (k/batch-delete-capable? store) "so sweep! deletes through batch-dissoc")
@@ -160,7 +161,7 @@
                                         k/multi-dissoc (refuse "the atomic multi-key fallback")
                                         k/dissoc (refuse "single-key deletes")
                                         konserve-rocksdb.core/key-page (fn [db c limit] (swap! pages inc) (page-fn db c limit))
-                                        rocksdb/batch (fn [db m] (when (:delete m) (swap! multi-deletes inc)) (batch-fn db m))]
+                                        konserve-rocksdb.core/delete-entries! (fn [db ks] (swap! multi-deletes inc) (delete-fn db ks))]
                             (if sync?
                               (gc/sweep! store reachable cutoff 3 {:sync? true :page-size 4})
                               (let [r (<!! (gc/sweep! store reachable cutoff 3 {:sync? false :page-size 4}))]
