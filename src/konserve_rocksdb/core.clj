@@ -3,7 +3,7 @@
   (:require [konserve.impl.defaults :refer [connect-default-store]]
             [konserve.protocols :as protocols]
             [konserve.impl.storage-layout :refer [PBackingStore PBackingBlob PBackingLock
-                                                  PBackingOpen
+                                                  PBackingOpen PKeyPageBackingStore
                                                   PMultiWriteBackingStore PMultiReadBackingStore
                                                   -delete-store]]
             [konserve.utils :refer [async+sync *default-sync-translation*]]
@@ -12,7 +12,9 @@
             [clj-rocksdb :as rocksdb]
             [taoensso.nippy :as nippy]
             [clojure.string :as str])
-  (:import (java.io ByteArrayInputStream Closeable)))
+  (:import (java.io ByteArrayInputStream Closeable)
+           (java.util Arrays)
+           (org.rocksdb RocksDB RocksIterator)))
 
 (set! *warn-on-reflection* 1)
 
@@ -142,6 +144,48 @@
                 (go-try-
                  (swap! data assoc :value blob)))))
 
+;; The same physical keys `-keys` lists: everything but the `.meta` entry that
+;; sits beside each blob.
+(defn- listed-key? [k]
+  (not (str/ends-with? k ".meta")))
+
+(defn- key-page
+  "At most `limit` of the physical keys `-keys` lists, in RocksDB's key order,
+  starting after `cursor` (nil starts at the first key). The cursor returned is
+  the last key of the page, or nil when the database has no key after it.
+
+  A raw iterator rather than `rocksdb/iterator`, which decodes every value it
+  passes: a page needs keys only, and a value is a whole blob. The cursor is
+  encoded with the database's own key encoder, so the seek lands where the key
+  is or would be: a cursor deleted since the last page still resumes after it.
+  Every page is a fresh iterator, so pages are not one snapshot."
+  [rdb cursor limit]
+  (let [^RocksDB raw (:db rdb)
+        encode (:key-encoder rdb)
+        decode (:key-decoder rdb)]
+    (with-open [^RocksIterator it (.newIterator raw)]
+      (if (some? cursor)
+        (let [^bytes after (encode cursor)]
+          (.seek it after)
+          (when (and (.isValid it) (Arrays/equals after (.key it)))
+            (.next it)))
+        (.seekToFirst it))
+      (loop [ks []]
+        (cond
+          (= limit (count ks))
+          {:keys ks :cursor (when (.isValid it) (peek ks))}
+
+          (.isValid it)
+          (let [k (decode (.key it))]
+            (.next it)
+            (recur (if (listed-key? k) (conj ks k) ks)))
+
+          :else
+          ;; An iterator also stops on an I/O error; `status` throws it, so a
+          ;; failed read is not mistaken for the end of the keys.
+          (do (.status it)
+              {:keys ks :cursor nil}))))))
+
 (defrecord RocksDBStore [path db read-cache]
   ;; RocksDB evaluates the comparison — `compare-and-put!` runs it inside an
   ;; optimistic transaction whose commit fails if anyone wrote the compared key in
@@ -198,7 +242,15 @@
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (->> (rocksdb/iterator @db)
                               (map first)
-                              (filter #(not (str/ends-with? % ".meta")))))))
+                              (filter listed-key?)))))
+
+  ;; One page of what `-keys` lists, so `konserve.gc/sweep!` reads key
+  ;; metadata a page at a time. Batch deletion needs nothing here: konserve
+  ;; derives it from `-multi-delete-blobs` below for an in-place store.
+  PKeyPageBackingStore
+  (-key-page-blobs [_ cursor env]
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try- (key-page @db cursor (:limit env 1000)))))
 
   ;; `-create-store` also OPENS the database handle, so an existing store needs
   ;; this to get one: `connect-default-store` calls `-create-store` only for a
