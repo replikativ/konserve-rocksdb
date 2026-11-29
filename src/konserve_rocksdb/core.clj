@@ -3,7 +3,7 @@
   (:require [konserve.impl.defaults :refer [connect-default-store]]
             [konserve.protocols :as protocols]
             [konserve.impl.storage-layout :refer [PBackingStore PBackingBlob PBackingLock
-                                                  PBackingOpen
+                                                  PBackingOpen PKeyPageBackingStore
                                                   PMultiWriteBackingStore PMultiReadBackingStore
                                                   -delete-store]]
             [konserve.utils :refer [async+sync *default-sync-translation*]]
@@ -11,8 +11,11 @@
             [superv.async :refer [go-try-]]
             [clj-rocksdb :as rocksdb]
             [taoensso.nippy :as nippy]
+            [clojure.java.io :as io]
             [clojure.string :as str])
-  (:import (java.io ByteArrayInputStream Closeable)))
+  (:import (java.io ByteArrayInputStream Closeable)
+           (java.util Arrays)
+           (org.rocksdb RocksDB RocksIterator WriteBatch WriteOptions)))
 
 (set! *warn-on-reflection* 1)
 
@@ -31,6 +34,21 @@
   Boolean
   (-release [_ env]
     (if (:sync? env) nil (go-try- nil))))
+
+;; `rocksdb/batch` with the same argument: the puts (alternating keys and
+;; values) and deletes land in one atomic write. Not `rocksdb/batch` itself:
+;; clj-rocksdb 0.1.36 gives each batch a `WriteOptions` it never closes, a
+;; native allocation per call, and every write and delete comes here.
+(defn- write-batch! [rdb {puts :put deletes :delete}]
+  (let [encode-key (:key-encoder rdb)
+        encode-val (:val-encoder rdb)]
+    (with-open [wb (WriteBatch.)
+                wo (WriteOptions.)]
+      (doseq [[k v] (partition 2 puts)]
+        (.put wb ^bytes (encode-key k) ^bytes (encode-val v)))
+      (doseq [k deletes]
+        (.delete wb ^bytes (encode-key k)))
+      (.write ^RocksDB (:db rdb) wo wb))))
 
 (defrecord RocksDBKV [store db key data]
   PBackingBlob
@@ -83,9 +101,10 @@
                            (finally
                              ;; Whatever happened, this read is spent.
                              (swap! cache dissoc meta-key))))
-                       (do
-                         (rocksdb/put db meta-key new-meta)
-                         (rocksdb/put db key (:value @data)))))))))
+                       ;; One write, like the fenced one: as two puts, a delete
+                       ;; between them (`multi-dissoc` takes no per-key lock), or
+                       ;; a crash, left a value without its metadata.
+                       (write-batch! db {:put [meta-key new-meta key (:value @data)]})))))))
   (-close [_ env]
     (if (:sync? env) (reset! data {}) (go-try- (reset! data {}))))
   (-get-lock [_ env]
@@ -142,6 +161,50 @@
                 (go-try-
                  (swap! data assoc :value blob)))))
 
+;; A RocksDB database always has a CURRENT file. The directory alone says
+;; nothing: it can be empty, or hold something else.
+(defn- database-exists? [path]
+  (.exists (io/file path "CURRENT")))
+
+;; The same physical keys `-keys` lists: everything but the `.meta` entry that
+;; sits beside each blob.
+(defn- listed-key? [k]
+  (not (str/ends-with? k ".meta")))
+
+(defn- key-page
+  "At most `limit` of the physical keys `-keys` lists, in RocksDB's key order,
+  starting after `cursor` (nil starts at the first key). The cursor returned is
+  the last key of the page, or nil when the database has no key after it.
+
+  A raw iterator rather than `rocksdb/iterator`, which decodes every value it
+  passes: a page needs keys only, and a value is a whole blob. The cursor is
+  encoded with the database's own key encoder, so the seek lands where the key
+  is or would be: a cursor deleted since the last page still resumes after it.
+  Every page is a fresh iterator, so pages are not one snapshot."
+  [rdb cursor limit]
+  (let [^RocksDB raw (:db rdb)
+        encode (:key-encoder rdb)
+        decode (:key-decoder rdb)]
+    (with-open [^RocksIterator it (.newIterator raw)]
+      (if (some? cursor)
+        (let [^bytes after (encode cursor)]
+          (.seek it after)
+          (when (and (.isValid it) (Arrays/equals after (.key it)))
+            (.next it)))
+        (.seekToFirst it))
+      (loop [ks []]
+        (let [valid? (.isValid it)]
+          ;; An iterator also stops on an I/O error; `status` throws it, so a
+          ;; failed seek or step is not mistaken for the end of the keys and a
+          ;; sweep does not end early, reporting success.
+          (when-not valid? (.status it))
+          (cond
+            (= limit (count ks)) {:keys ks :cursor (when valid? (peek ks))}
+            valid? (let [k (decode (.key it))]
+                     (.next it)
+                     (recur (if (listed-key? k) (conj ks k) ks)))
+            :else {:keys ks :cursor nil}))))))
+
 (defrecord RocksDBStore [path db read-cache]
   ;; RocksDB evaluates the comparison — `compare-and-put!` runs it inside an
   ;; optimistic transaction whose commit fails if anyone wrote the compared key in
@@ -159,9 +222,11 @@
   (-create-blob [this store-key env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (RocksDBKV. this @db store-key (atom {})))))
+  ;; Both entries of the blob. Deleting only the value left the `.meta` entry
+  ;; behind for good: no listing shows it, so nothing could reclaim it.
   (-delete-blob [_ store-key env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (rocksdb/delete @db store-key))))
+                (go-try- (write-batch! @db {:delete [store-key (str store-key ".meta")]}))))
   (-blob-exists? [_ store-key env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (rocksdb/get @db store-key))))
@@ -170,7 +235,7 @@
                 (go-try- (rocksdb/put @db to (rocksdb/get @db from)))))
   (-atomic-move [_ from to env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (rocksdb/batch @db {:put [to (rocksdb/get @db from)] :delete from}))))
+                (go-try- (write-batch! @db {:put [to (rocksdb/get @db from)] :delete [from]}))))
   (-migratable [_ _key _store-key env]
     (if (:sync? env) nil (go-try- nil)))
   (-migrate [_backing _migration-key _key-vec _serializer _read-handlers _write-handlers env]
@@ -181,13 +246,12 @@
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (reset! db (rocksdb/create-db path rocks-db-config)))))
   ;; `connect-default-store` asks the BACKING whether the store exists, then
-  ;; opens it (`-open-store`) or creates it (`-create-store`). A RocksDB
-  ;; database always has a CURRENT file, so that is the test. The
-  ;; `store/-store-exists?` multimethod below is a different function: it
-  ;; answers for the config, before there is a backing.
+  ;; opens it (`-open-store`) or creates it (`-create-store`). The
+  ;; `store/-store-exists?` multimethod below asks for a config, before there
+  ;; is a backing; both answer with `database-exists?`.
   (-store-exists? [_ env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (.exists (clojure.java.io/file path "CURRENT")))))
+                (go-try- (database-exists? path))))
   (-sync-store [_ env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (rocksdb/sync @db))))
@@ -198,7 +262,15 @@
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (->> (rocksdb/iterator @db)
                               (map first)
-                              (filter #(not (str/ends-with? % ".meta")))))))
+                              (filter listed-key?)))))
+
+  ;; One page of what `-keys` lists, so `konserve.gc/sweep!` reads key
+  ;; metadata a page at a time. Batch deletion needs nothing here: konserve
+  ;; derives it from `-multi-delete-blobs` below for an in-place store.
+  PKeyPageBackingStore
+  (-key-page-blobs [_ cursor env]
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try- (key-page @db cursor (:limit env 1000)))))
 
   ;; `-create-store` also OPENS the database handle, so an existing store needs
   ;; this to get one: `connect-default-store` calls `-create-store` only for a
@@ -221,7 +293,7 @@
                                         [store-key value
                                          (str store-key ".meta") {:header header :meta meta}])
                                       store-key-values)]
-                     (rocksdb/batch @db {:put puts})
+                     (write-batch! @db {:put puts})
                      ;; Return success map
                      (into {} (map (fn [[store-key _]] [store-key true]) store-key-values)))))))
 
@@ -230,15 +302,18 @@
                 (go-try-
                  (if (empty? store-keys)
                    {}
-                   ;; Check which keys exist, then delete both key and key.meta
+                   ;; Which keys existed is only the answer; both entries of
+                   ;; EVERY requested key are deleted. konserve's batch deletion
+                   ;; reports each key it hands here as deleted, and a `.meta`
+                   ;; entry can outlive its value (a `-delete-blob` before it
+                   ;; deleted both), so skipping absent values would leave it.
                    (let [existing-keys (into #{}
                                              (filter #(rocksdb/get @db %))
                                              store-keys)
                          deletes (mapcat (fn [store-key]
                                            [store-key (str store-key ".meta")])
-                                         existing-keys)]
-                     (when (seq deletes)
-                       (rocksdb/batch @db {:delete deletes}))
+                                         store-keys)]
+                     (write-batch! @db {:delete deletes})
                      ;; Return map showing which keys existed
                      (into {} (map (fn [k] [k (contains? existing-keys k)]) store-keys)))))))
 
@@ -308,8 +383,7 @@
   [{:keys [path] :as config} opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
-               ;; Check if store exists
-               (when-not (.exists (clojure.java.io/file path))
+               (when-not (database-exists? path)
                  (throw (ex-info (str "RocksDB store does not exist at path: " path)
                                  {:path path :config config})))
                (connect-rocksdb-store path))))
@@ -318,8 +392,7 @@
   [{:keys [path] :as config} opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
-               ;; Check if store already exists
-               (when (.exists (clojure.java.io/file path))
+               (when (database-exists? path)
                  (throw (ex-info (str "RocksDB store already exists at path: " path)
                                  {:path path :config config})))
                (connect-rocksdb-store path))))
@@ -328,8 +401,7 @@
   [{:keys [path] :as config} opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
-               ;; RocksDB store exists if the directory exists
-               (.exists (clojure.java.io/file path)))))
+               (database-exists? path))))
 
 (defmethod store/-delete-store :rocksdb
   [{:keys [path] :as config} opts]

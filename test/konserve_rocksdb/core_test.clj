@@ -1,6 +1,8 @@
 (ns konserve-rocksdb.core-test
   (:require [clojure.test :refer [deftest testing is]]
             [konserve.core :as k]
+            [konserve.store :as store]
+            [clojure.java.io :as io]
             [clojure.core.async :refer [<!!]]
             [konserve.compliance-test :refer [compliance-test
                                               conditional-write-compliance-test]]
@@ -144,3 +146,28 @@
           (is (= #{"k" "k2"} (set (map :key (k/keys s2 {:sync? true})))))
           (finally (release-rocksdb s2))))
       (delete-rocksdb-store path))))
+
+(deftest an-empty-directory-is-not-a-store
+  (testing "the config-level `store/` functions agree with the backing: a
+            directory without RocksDB's CURRENT file is not a store. They
+            checked only the directory, so an empty one existed, could not be
+            created, and connected as a new database."
+    (let [path "/tmp/krdb-test-empty-dir"
+          config {:backend :rocksdb :path path :id #uuid "6b3f1c1e-2a9d-4c55-9a51-0d9a1f6f1e01"}]
+      (try (delete-rocksdb-store path) (catch Exception _ nil))
+      (.mkdirs (io/file path))
+      (try
+        (is (.isDirectory (io/file path)))
+        (is (false? (store/store-exists? config {:sync? true})))
+        (is (false? (<!! (store/store-exists? config {:sync? false}))))
+        (is (thrown-with-msg? Exception #"does not exist"
+                              (store/connect-store config {:sync? true})))
+        (let [s (store/create-store config {:sync? true})]
+          (try
+            (k/assoc s "k" 1 {:sync? true})
+            (is (true? (store/store-exists? config {:sync? true})))
+            (finally (store/release-store config s {:sync? true}))))
+        (is (thrown-with-msg? Exception #"already exists"
+                              (store/create-store config {:sync? true})))
+        (finally
+          (delete-rocksdb-store path))))))
