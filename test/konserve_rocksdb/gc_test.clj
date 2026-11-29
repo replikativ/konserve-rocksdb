@@ -116,6 +116,15 @@
               (is (= 2 (count (physical-keys store))))
               (k/dissoc store [:single] {:sync? true})
               (is (empty? (physical-keys store))))
+            (testing "writes and deletes do not go through clj-rocksdb's batch,
+                      which leaks a native WriteOptions per call"
+              (with-redefs [rocksdb/batch (fn [& _] (throw (ex-info "rocksdb/batch used" {})))]
+                (k/assoc store [:w] 1 {:sync? true})
+                (k/assoc store [:w] 2 {:sync? true})
+                (k/dissoc store [:w] {:sync? true})
+                (k/assoc store [:w] 3 {:sync? true})
+                (is (= #{[:w]} (set (run (k/batch-dissoc store [[:w]] opts))))))
+              (is (empty? (physical-keys store))))
             (testing "a failed chunk is reported failed and its keys stay"
               (doseq [key ks] (k/assoc store key 1 {:sync? true}))
               (let [orig @#'konserve-rocksdb.core/delete-entries!
