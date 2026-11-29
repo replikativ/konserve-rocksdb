@@ -104,6 +104,18 @@
                 (is (= 2 @calls) "152 keys, chunks of 100"))
               (is (empty? (k/keys store {:sync? true})))
               (is (empty? (physical-keys store)) "the .meta entries are gone too"))
+            (testing "a key whose value is gone but whose .meta stayed is deleted whole"
+              (k/assoc store [:orphan] 1 {:sync? true})
+              (let [value-key (first (filter #(not (.endsWith ^String % ".meta")) (physical-keys store)))]
+                (rocksdb/delete @(:db (:backing store)) value-key))
+              (is (= 1 (count (physical-keys store))) "only the .meta entry is left")
+              (is (= #{[:orphan]} (set (run (k/batch-dissoc store [[:orphan]] opts)))))
+              (is (empty? (physical-keys store))))
+            (testing "a single-key dissoc deletes the .meta entry too"
+              (k/assoc store [:single] 1 {:sync? true})
+              (is (= 2 (count (physical-keys store))))
+              (k/dissoc store [:single] {:sync? true})
+              (is (empty? (physical-keys store))))
             (testing "a failed chunk is reported failed and its keys stay"
               (doseq [key ks] (k/assoc store key 1 {:sync? true}))
               (let [orig rocksdb/batch
@@ -136,14 +148,17 @@
                 batch-fn rocksdb/batch
                 refuse (fn [what] (fn [& _] (throw (ex-info (str "sweep used " what) {}))))]
             (doseq [key ks] (k/assoc store key {:v key} {:sync? true}))
+            (is (k/batch-delete-capable? store) "so sweep! deletes through batch-dissoc")
             (Thread/sleep 5)
             (let [cutoff (Date.)
-                  ;; Observed at the RocksDB calls: konserve calls the backing's
-                  ;; protocol methods through call-site caches, past any redef.
-                  ;; `-keys` is the only `rocksdb/iterator` caller and
-                  ;; `-delete-blob` the only `rocksdb/delete` caller.
+                  ;; Observed at the RocksDB calls and konserve's public API:
+                  ;; konserve calls the backing's protocol methods through
+                  ;; call-site caches, past any redef. `-keys` is the only
+                  ;; `rocksdb/iterator` caller; sweep!'s two other ways to delete
+                  ;; are `k/multi-dissoc` and `k/dissoc`.
                   deleted (with-redefs [rocksdb/iterator (refuse "a full listing")
-                                        rocksdb/delete (refuse "single-key deletes")
+                                        k/multi-dissoc (refuse "the atomic multi-key fallback")
+                                        k/dissoc (refuse "single-key deletes")
                                         konserve-rocksdb.core/key-page (fn [db c limit] (swap! pages inc) (page-fn db c limit))
                                         rocksdb/batch (fn [db m] (when (:delete m) (swap! multi-deletes inc)) (batch-fn db m))]
                             (if sync?

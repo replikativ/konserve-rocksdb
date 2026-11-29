@@ -177,20 +177,17 @@
             (.next it)))
         (.seekToFirst it))
       (loop [ks []]
-        (cond
-          (= limit (count ks))
-          {:keys ks :cursor (when (.isValid it) (peek ks))}
-
-          (.isValid it)
-          (let [k (decode (.key it))]
-            (.next it)
-            (recur (if (listed-key? k) (conj ks k) ks)))
-
-          :else
+        (let [valid? (.isValid it)]
           ;; An iterator also stops on an I/O error; `status` throws it, so a
-          ;; failed read is not mistaken for the end of the keys.
-          (do (.status it)
-              {:keys ks :cursor nil}))))))
+          ;; failed seek or step is not mistaken for the end of the keys and a
+          ;; sweep does not end early, reporting success.
+          (when-not valid? (.status it))
+          (cond
+            (= limit (count ks)) {:keys ks :cursor (when valid? (peek ks))}
+            valid? (let [k (decode (.key it))]
+                     (.next it)
+                     (recur (if (listed-key? k) (conj ks k) ks)))
+            :else {:keys ks :cursor nil}))))))
 
 (defrecord RocksDBStore [path db read-cache]
   ;; RocksDB evaluates the comparison — `compare-and-put!` runs it inside an
@@ -209,9 +206,11 @@
   (-create-blob [this store-key env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (RocksDBKV. this @db store-key (atom {})))))
+  ;; Both entries of the blob. Deleting only the value left the `.meta` entry
+  ;; behind for good: no listing shows it, so nothing could reclaim it.
   (-delete-blob [_ store-key env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (rocksdb/delete @db store-key))))
+                (go-try- (rocksdb/batch @db {:delete [store-key (str store-key ".meta")]}))))
   (-blob-exists? [_ store-key env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (rocksdb/get @db store-key))))
@@ -287,15 +286,18 @@
                 (go-try-
                  (if (empty? store-keys)
                    {}
-                   ;; Check which keys exist, then delete both key and key.meta
+                   ;; Which keys existed is only the answer; both entries of
+                   ;; EVERY requested key are deleted. konserve's batch deletion
+                   ;; reports each key it hands here as deleted, and a `.meta`
+                   ;; entry can outlive its value (a `-delete-blob` before it
+                   ;; deleted both), so skipping absent values would leave it.
                    (let [existing-keys (into #{}
                                              (filter #(rocksdb/get @db %))
                                              store-keys)
                          deletes (mapcat (fn [store-key]
                                            [store-key (str store-key ".meta")])
-                                         existing-keys)]
-                     (when (seq deletes)
-                       (rocksdb/batch @db {:delete deletes}))
+                                         store-keys)]
+                     (rocksdb/batch @db {:delete deletes})
                      ;; Return map showing which keys existed
                      (into {} (map (fn [k] [k (contains? existing-keys k)]) store-keys)))))))
 
