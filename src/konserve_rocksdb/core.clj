@@ -242,9 +242,13 @@
     (if (:sync? env) nil (go-try- nil)))
   (-handle-foreign-key [_ _migration-key _serializer _read-handlers _write-handlers env]
     (if (:sync? env) nil (go-try- nil)))
+  ;; RocksDB's `create_if_missing` makes only the LAST directory of the path,
+  ;; so `a/b` with no `a` failed with "While mkdir if missing: ... No such
+  ;; file or directory". The parents are made here, as the file backend does.
   (-create-store [_ env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (reset! db (rocksdb/create-db path rocks-db-config)))))
+                (go-try- (some-> (io/file path) .getAbsoluteFile .getParentFile .mkdirs)
+                         (reset! db (rocksdb/create-db path rocks-db-config)))))
   ;; `connect-default-store` asks the BACKING whether the store exists, then
   ;; opens it (`-open-store`) or creates it (`-create-store`). The
   ;; `store/-store-exists?` multimethod below asks for a config, before there
