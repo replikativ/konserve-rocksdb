@@ -171,3 +171,20 @@
                               (store/create-store config {:sync? true})))
         (finally
           (delete-rocksdb-store path))))))
+
+(deftest create-store-in-nested-missing-directory
+  (testing "a path whose parent directories do not exist yet is created, not
+            rejected by RocksDB's single-level mkdir"
+    (let [root (str "/tmp/krdb-test-nested-" (System/nanoTime))
+          path (str root "/a/b/cache")
+          config {:backend :rocksdb :path path :id #uuid "7a1e0000-0000-0000-0000-000000000001"}]
+      (try
+        (let [s (store/create-store config {:sync? true})]
+          (try
+            (k/assoc s :x 1 {:sync? true})
+            (is (= 1 (k/get s :x nil {:sync? true})))
+            (finally (store/release-store config s {:sync? true}))))
+        (is (store/store-exists? config {:sync? true}))
+        (finally
+          (delete-rocksdb-store path)
+          (doseq [f (reverse (file-seq (io/file root)))] (io/delete-file f true)))))))
