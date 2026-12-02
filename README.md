@@ -57,9 +57,10 @@ and value is kept. The conversion is one-way: **older releases cannot read a
 converted store** (they cannot find its keys), so upgrade every process that
 opens a store before writing to it with the new release.
 
-This also recovers keys written by releases on nippy 3.1.1 (before late 2023):
-nippy 3.3 changed how short strings are encoded, and later releases could no
-longer find those keys.
+Keys written by unreleased builds from late 2023 to late 2025 (nippy 3.3.0
+encoded short strings differently, so released versions could not find them)
+are recovered too, where the store has no entry for the same key in the
+released encoding.
 
 ## License
 

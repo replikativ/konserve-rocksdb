@@ -4,8 +4,8 @@
   Up to 0.2.26 every RocksDB key and value was `taoensso.nippy/freeze` output.
   What was frozen is narrow: a key is a string, a value entry a byte array (or
   nil, from copying an absent key), a metadata entry a map of keywords to byte
-  arrays. This reads exactly those types, as written by every nippy release
-  konserve-rocksdb shipped with (3.1.1, 3.3.0, 3.4.2), including nippy's LZ4
+  arrays. This reads exactly those types, as written by every nippy version
+  konserve-rocksdb was built with (3.1.1, 3.3.0, 3.4.2), including nippy's LZ4
   compression of payloads over 8 KiB. It refuses anything else rather than
   guess: a store holding something unexpected stops migrating, loudly, with
   nothing deleted.
@@ -18,7 +18,7 @@
 
 (set! *warn-on-reflection* true)
 
-(def ^:private ^bytes head-sig
+(def ^:private ^"[B" head-sig
   "nippy's header: \"NPY\" and one byte naming compressor and encryptor."
   (.getBytes "NPY" StandardCharsets/US_ASCII))
 
@@ -51,16 +51,23 @@
     (unsupported "invalid length" {:length n}))
   n)
 
-(defn- read-ba ^bytes [^DataInputStream in ^long n]
-  (let [ba (byte-array (checked-count n))]
+(defn- read-ba
+  "`n` bytes of `in`, refusing a length the entry cannot hold before
+  allocating it."
+  [^DataInputStream in ^long n]
+  (when (> (checked-count n) (.available in))
+    (unsupported "length beyond the end of the entry" {:length n :available (.available in)}))
+  (let [ba (byte-array n)]
     (.readFully in ba)
     ba))
 
 (defn- read-str ^String [^DataInputStream in ^long n]
-  (String. (read-ba in n) StandardCharsets/UTF_8))
+  (let [^"[B" ba (read-ba in n)]
+    (String. ba StandardCharsets/UTF_8)))
 
 ;; nippy counts: "sm*" ids store n + Byte/MIN_VALUE in one byte (0..255), the
-;; older signed "sm" ids store n itself (0..127), "md" a short, "lg" an int.
+;; signed "sm" ids store n itself (0..127), "md" a short, "lg" an int. nippy
+;; 3.3.0 wrote the sm* ids; 3.1.1 and, by default, 3.4.2 the signed ones.
 (defn- sm* ^long [^DataInputStream in] (- (long (.readByte in)) Byte/MIN_VALUE))
 (defn- sm ^long [^DataInputStream in] (long (.readByte in)))
 (defn- md ^long [^DataInputStream in] (long (.readShort in)))
@@ -69,8 +76,11 @@
 (declare read-value)
 
 (defn- read-map [^DataInputStream in ^long n]
+  ;; Every entry takes at least two bytes.
+  (when (> (* 2 (checked-count n)) (.available in))
+    (unsupported "map count beyond the end of the entry" {:count n}))
   (loop [i 0 m (transient {})]
-    (if (< i (checked-count n))
+    (if (< i n)
       (let [k (read-value in)
             v (read-value in)]
         (recur (inc i) (assoc! m k v)))
@@ -78,7 +88,7 @@
 
 (defn- read-value
   "One nippy value of the types konserve-rocksdb stored. Type ids are nippy's
-  (`taoensso.nippy/types-spec`), current and the ones 3.1.1 still wrote."
+  (`taoensso.nippy/types-spec`), including the deprecated ones."
   [^DataInputStream in]
   (let [id (.readUnsignedByte in)]
     (case (int id)
@@ -87,8 +97,8 @@
       9 false
       ;; strings
       34 ""
-      96 (read-str in (sm* in))   ; str-sm*, nippy >= 3.3
-      105 (read-str in (sm in))   ; str-sm_, nippy <= 3.2
+      96 (read-str in (sm* in))   ; str-sm*
+      105 (read-str in (sm in))   ; str-sm_
       16 (read-str in (md in))
       13 (read-str in (lg in))
       11 (.readUTF in)            ; str_, nippy < 0.9.2
@@ -105,8 +115,8 @@
       2 (read-ba in (lg in))
       ;; maps
       19 {}
-      99 (read-map in (sm* in))   ; map-sm*, nippy >= 3.3
-      112 (read-map in (sm in))   ; map-sm_, nippy <= 3.2
+      99 (read-map in (sm* in))   ; map-sm*
+      112 (read-map in (sm in))   ; map-sm_
       33 (read-map in (md in))
       30 (read-map in (lg in))
       (unsupported (str "nippy type id " id) {:type-id id}))))
@@ -126,8 +136,11 @@
   ^bytes [^bytes ba ^long off]
   (let [in (DataInputStream. (ByteArrayInputStream. ba (int off) (- (alength ba) off)))
         n (checked-count (.readInt in))
-        out (byte-array n)
         src-off (+ off 4)
+        ;; LZ4 expands at most 255-fold; a larger claim is not LZ4 output.
+        _ (when (> n (+ 16 (* 255 (- (alength ba) src-off))))
+            (unsupported "LZ4 length beyond what the payload can hold" {:declared n}))
+        out (byte-array n)
         written (.decompress lz4 ba (int src-off) (int (- (alength ba) src-off)) out 0 (int n))]
     (when-not (== written n)
       (unsupported "LZ4 payload shorter than its declared length"
@@ -158,18 +171,21 @@
       (unsupported "trailing bytes after the value" {:trailing (.available in)}))
     v))
 
-(defn current-key-bytes
-  "The bytes nippy 3.3 to 3.10 freeze string `s` to, when they are not LZ4
-  compressed (frozen strings shorter than 8 KiB), else nil. A legacy key equal
-  to this was written by konserve-rocksdb 0.2.x on nippy >= 3.3; one that
-  differs, by an older release on nippy 3.1.1, which wrote short strings with
-  a different type id."
+(defn released-key-bytes
+  "The bytes every released konserve-rocksdb froze string `s` to (nippy 3.1.1
+  and 3.4.2 agree), when they are not LZ4 compressed (frozen strings up to
+  8 KiB), else nil.
+
+  Unreleased builds from late 2023 to late 2025 ran nippy 3.3.0, which wrote
+  strings of up to 255 bytes with another type id; nippy 3.4 went back to the
+  old one by default. Released versions could not find keys written that way.
+  A legacy key that differs from this comes from such a build."
   ^bytes [^String s]
   (let [ba (.getBytes s StandardCharsets/UTF_8)
         n (alength ba)
         head (cond
                (zero? n) [34]
-               (<= n 255) [96 (+ n Byte/MIN_VALUE)]
+               (<= n Byte/MAX_VALUE) [105 n]
                (<= n Short/MAX_VALUE) [16 (bit-shift-right n 8) (bit-and n 0xff)]
                :else nil)]
     (when (and head (<= (+ (count head) n) 8192))

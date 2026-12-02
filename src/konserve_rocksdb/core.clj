@@ -189,12 +189,16 @@
 ;; encoding and the next open resumes where it stopped. A legacy entry that
 ;; cannot be read stops the migration with an error, its batch unwritten.
 ;;
-;; When a legacy key and its converted twin both exist, the legacy one is
-;; newer: migration never leaves both, so it was written afterwards, by an
-;; older konserve-rocksdb opened on the converted store. It replaces the
-;; converted one. The exception is a key in the encoding nippy 3.1.1 wrote
-;; (konserve-rocksdb up to late 2023, before its keys silently changed bytes
-;; under nippy 3.3): the current-encoding twin is the newer one, and it wins.
+;; A legacy entry in the encoding every release wrote is authoritative: it is
+;; what the last release read. If its converted twin exists too, the legacy
+;; one was written later (migration never leaves both), by an older release
+;; opened on the converted store, and it replaces the twin.
+;;
+;; Unreleased builds from late 2023 to late 2025 ran nippy 3.3.0, which
+;; encoded short strings differently; released versions never found keys
+;; written that way. Such an entry is converted only where no entry in the
+;; released encoding exists for the same key, so it can fill a gap but never
+;; replace what a release wrote.
 
 (def ^:private ^:const migration-batch-size 1000)
 
@@ -223,31 +227,30 @@
 (defn- migrate-batch!
   "Convert `entries` in one atomic write.
 
-  An obsolete-encoding entry is skipped when its converted key exists, in the
-  database or earlier in this batch. Earlier batches are enough to look at:
-  nippy's header and type id lead the key bytes, and the current short-string
-  id (96) sorts before the obsolete one (105), so a current twin is always
-  converted first. (A 3.1.1 key of 128-255 bytes sorts first instead; its
-  current twin then simply replaces it.)"
+  An entry in nippy 3.3.0's encoding is skipped when its converted key exists,
+  in the database or earlier in this batch. Whichever of a pair sorts first,
+  that is enough: a released-encoding twin that sorts after it (short keys:
+  id 105 after 96) is converted later and replaces it; one that sorts before
+  it (128-255 byte keys: id 16 before 96) has been converted already."
   [^RocksDB raw entries]
   (with-open [wb (WriteBatch.)
               wo (WriteOptions.)]
     (let [written (java.util.HashSet.)]
-    (doseq [[^bytes k ^bytes v] entries]
-      (let [store-key (legacy/thaw k)
-            _ (when-not (string? store-key)
-                (throw (ex-info "konserve-rocksdb: a legacy key is not a string"
-                                {:type :konserve-rocksdb/unreadable-legacy-entry
-                                 :key store-key})))
-            new-key (encode store-key)
-            obsolete? (not (Arrays/equals k (legacy/current-key-bytes store-key)))
-            superseded? (and obsolete?
-                             (or (.contains written store-key)
-                                 (some? (.get raw new-key))))]
-        (when-not superseded?
-          (.put wb new-key (encode (legacy/thaw v)))
-          (.add written store-key))
-        (.delete wb k)))
+      (doseq [[^bytes k ^bytes v] entries]
+        (let [store-key (legacy/thaw k)
+              _ (when-not (string? store-key)
+                  (throw (ex-info "konserve-rocksdb: a legacy key is not a string"
+                                  {:type :konserve-rocksdb/unreadable-legacy-entry
+                                   :key store-key})))
+              new-key (encode store-key)
+              obsolete? (not (Arrays/equals k (legacy/released-key-bytes store-key)))
+              superseded? (and obsolete?
+                               (or (.contains written store-key)
+                                   (some? (.get raw new-key))))]
+          (when-not superseded?
+            (.put wb new-key (encode (legacy/thaw v)))
+            (.add written store-key))
+          (.delete wb k)))
       (.write raw wo wb))))
 
 (defn migrate-legacy!

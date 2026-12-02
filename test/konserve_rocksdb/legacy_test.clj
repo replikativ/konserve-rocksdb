@@ -144,16 +144,16 @@
     (is (same? (get sample-values k) (legacy/thaw ba))
         (str "nippy " version " " k))))
 
-(deftest current-key-bytes-are-nippy-3-3-and-later
-  (doseq [version ["3.3.0" "3.4.2"]
+(deftest released-key-bytes-are-what-releases-wrote
+  (doseq [version ["3.1.1" "3.4.2"]
           :let [s (samples version)]
           k [:short-key :meta-key :empty-key :long-key]]
-    (is (Arrays/equals ^bytes (get s k) (legacy/current-key-bytes (get sample-values k)))
+    (is (Arrays/equals ^bytes (get s k) (legacy/released-key-bytes (get sample-values k)))
         (str "nippy " version " " k)))
-  (testing "nippy 3.1.1 wrote short strings differently, which is how its keys are told apart"
-    (let [s (samples "3.1.1")]
+  (testing "nippy 3.3.0 wrote short strings differently, which is how its keys are told apart"
+    (let [s (samples "3.3.0")]
       (is (not (Arrays/equals ^bytes (:short-key s)
-                              (legacy/current-key-bytes (:short-key sample-values))))))))
+                              (legacy/released-key-bytes (:short-key sample-values))))))))
 
 (deftest unreadable-entries-are-refused
   (is (thrown? clojure.lang.ExceptionInfo (legacy/thaw (byte-array [78 80 89 0 81]))))
@@ -173,22 +173,30 @@
     (doseq [[^bytes k ^bytes v] kvs]
       (.put db k v))))
 
-(deftest a-nippy-3-1-1-key-does-not-replace-its-newer-twin
-  (let [s311 (samples "3.1.1")
+(deftest a-nippy-3-3-0-key-fills-gaps-but-never-replaces-a-released-one
+  (let [s330 (samples "3.3.0")
         s342 (samples "3.4.2")
+        long-key (:long-key sample-values)
         dir (temp-dir)
         path (str dir)]
     (try
-      ;; One store key in both encodings, as a store written under nippy 3.1.1
-      ;; and written to again after the 3.3 upgrade holds it.
-      (raw-put! path [[(:short-key s311) (:small-bytes s311)]
-                      [(:short-key s342) (:medium-bytes s342)]])
+      (raw-put! path [;; one store key in both encodings, short and 200 bytes
+                      ;; long, so the 3.3.0 entry sorts after the released one
+                      ;; once and before it once
+                      [(:short-key s330) (:medium-bytes s330)]
+                      [(:short-key s342) (:small-bytes s342)]
+                      [(:long-key s330) (:medium-bytes s330)]
+                      [(:long-key s342) (:small-bytes s342)]
+                      ;; and one only a 3.3.0 build wrote
+                      [(:meta-key s330) (:meta s330)]])
       (let [rdb (clj-rocksdb/create-db path core/rocks-db-config)]
         (try
-          (is (= 2 (core/migrate-legacy! rdb)))
-          (is (Arrays/equals ^bytes (pattern 1000)
-                             ^bytes (clj-rocksdb/get rdb (:short-key sample-values)))
-              "the nippy >= 3.3 entry, written later, survives")
+          (is (= 5 (core/migrate-legacy! rdb)))
+          (doseq [k [(:short-key sample-values) long-key]]
+            (is (Arrays/equals ^bytes (pattern 100) ^bytes (clj-rocksdb/get rdb k))
+                "the released encoding's entry is the one kept"))
+          (is (same? (:meta sample-values) (clj-rocksdb/get rdb (:meta-key sample-values)))
+              "a key only nippy 3.3.0 wrote is recovered")
           (finally (.close ^java.io.Closeable rdb))))
-      (is (= 1 (count (raw-keys path))))
+      (is (= 3 (count (raw-keys path))))
       (finally (delete-tree dir)))))
