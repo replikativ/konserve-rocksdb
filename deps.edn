@@ -1,6 +1,9 @@
 {:paths ["src"]
  :deps {org.clojure/clojure {:mvn/version "1.12.7"}
         org.replikativ/clj-rocksdb {:mvn/version "0.1.36"}
+        ;; Only to convert stores written by 0.2.26 and earlier, see
+        ;; konserve-rocksdb.legacy. 3.10.0 fixes GHSA-3j76-gphv-mwch.
+        com.taoensso/nippy {:mvn/version "3.10.0"}
         org.replikativ/konserve {:mvn/version "0.9.415"}
         org.replikativ/superv.async {:mvn/version "0.3.56"}}
  :aliases {:dev {:extra-paths ["test"]}

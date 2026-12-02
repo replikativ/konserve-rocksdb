@@ -6,9 +6,15 @@
             [clojure.core.async :refer [<!!]]
             [konserve.compliance-test :refer [compliance-test
                                               conditional-write-compliance-test]]
+            [konserve.impl.defaults :refer [key->store-key]]
+            [konserve.impl.storage-layout :refer [header-size]]
             [konserve-rocksdb.core :refer [connect-rocksdb-store
                                            delete-rocksdb-store
-                                           release-rocksdb]]))
+                                           release-rocksdb]])
+  (:import (java.nio ByteBuffer)
+           (java.nio.charset StandardCharsets)
+           (java.util Arrays)
+           (org.rocksdb Options RocksDB RocksIterator)))
 
 (deftest rocksdb-compliance-sync-test
   (let [path "/tmp/rocks-db-sync-test"
@@ -188,3 +194,37 @@
         (finally
           (delete-rocksdb-store path)
           (doseq [f (reverse (file-seq (io/file root)))] (io/delete-file f true)))))))
+
+(deftest the-on-disk-format-has-no-serializer
+  (testing "a key is its store key's UTF-8 bytes, a value konserve's bytes as
+            they are, and a .meta entry konserve's header followed by its meta"
+    (let [path (str "/tmp/krdb-test-format-" (System/nanoTime))
+          blob (byte-array (map unchecked-byte (range 300)))]
+      (try
+        (let [s (connect-rocksdb-store path)]
+          (try
+            (k/assoc s :edn {:a 1} {:sync? true})
+            (k/bassoc s :bin blob {:sync? true})
+            (finally (release-rocksdb s))))
+        (let [entries (with-open [opts (Options.)
+                                  db (RocksDB/openReadOnly opts path)
+                                  ^RocksIterator it (.newIterator db)]
+                        (.seekToFirst it)
+                        (loop [acc {}]
+                          (if (.isValid it)
+                            (let [k (String. (.key it) StandardCharsets/UTF_8)
+                                  v (.value it)]
+                              (.next it)
+                              (recur (assoc acc k v)))
+                            acc)))
+              ks (map key->store-key [:edn :bin])]
+          (is (= (set (mapcat (fn [sk] [sk (str sk ".meta")]) ks)) (set (keys entries))))
+          (is (Arrays/equals blob ^bytes (get entries (key->store-key :bin)))
+              "a binary value is stored as written")
+          (doseq [sk ks
+                  :let [^bytes m (get entries (str sk ".meta"))]]
+            (is (= 1 (aget m 0)) "konserve's header comes first (layout version 1)")
+            (is (= (- (alength m) header-size) (.getInt (ByteBuffer/wrap m) 4))
+                "then exactly the meta-size bytes the header announces")))
+        (finally
+          (delete-rocksdb-store path))))))

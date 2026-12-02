@@ -55,7 +55,7 @@
             (dotimes [i 23] (k/assoc store [:k i] {:v i} {:sync? true}))
             ;; Not a konserve blob: pages list what `-keys` lists, artifacts
             ;; included, and leave it to konserve to skip them.
-            (rocksdb/put @(:db backing) "artifact.tmp" "x")
+            (rocksdb/put @(:db backing) "artifact.tmp" (.getBytes "x"))
             (let [listed (listed-keys backing)
                   whole (page backing nil 1000 sync?)]
               (is (= 24 (count listed)))
