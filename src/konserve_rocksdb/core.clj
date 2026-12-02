@@ -2,13 +2,15 @@
   "Address globally aggregated immutable key-value stores(s)."
   (:require [konserve.impl.defaults :refer [connect-default-store]]
             [konserve.protocols :as protocols]
+            [konserve.encryptor :refer [associated-data]]
             [konserve.impl.storage-layout :refer [PBackingStore PBackingBlob PBackingLock
                                                   PBackingOpen PKeyPageBackingStore
                                                   PMultiWriteBackingStore PMultiReadBackingStore
-                                                  -delete-store header-size]]
+                                                  -delete-store header-size parse-header]]
             [konserve.utils :refer [async+sync *default-sync-translation*]]
             [konserve.store :as store]
             [superv.async :refer [go-try-]]
+            [clojure.core.async :as async]
             [clj-rocksdb :as rocksdb]
             [konserve-rocksdb.legacy :as legacy]
             [replikativ.logging :as log]
@@ -16,8 +18,9 @@
             [clojure.string :as str])
   (:import (java.io ByteArrayInputStream Closeable)
            (java.nio.charset StandardCharsets)
-           (java.util Arrays)
-           (org.rocksdb RocksDB RocksIterator WriteBatch WriteOptions)))
+           (java.util Arrays ArrayList)
+           (org.rocksdb OptimisticTransactionDB ReadOptions RocksDB RocksDBException
+                        RocksIterator Status$Code Transaction WriteBatch WriteOptions)))
 
 (set! *warn-on-reflection* 1)
 
@@ -32,18 +35,20 @@
 ;;   value          konserve's value bytes, unchanged
 ;;   key + ".meta"  konserve's header bytes followed by its meta bytes
 ;;
-;; Up to 0.2.26 all three went through nippy, which was never needed. A store
-;; written then is converted when it is opened, see `migrate-legacy!`.
+;; Up to 0.2.26 all three went through nippy, which was never needed. Those
+;; entries are read where they are and replaced on the next write of their
+;; key, see "Legacy entries" below.
 
 (defn- encode-key
   "The RocksDB key for store key `k`: its UTF-8 bytes.
 
   It may not start with \"NPY\": that prefix is how a legacy (nippy) key is
-  recognised, and the conversion relies on it naming legacy keys and nothing
-  else. konserve never makes such a key (its store keys are lowercase hex
-  UUIDs plus suffixes, see `konserve.impl.defaults/key->store-key`), so this
-  refuses nothing in practice; it makes the invariant hold by construction
-  rather than by konserve's naming."
+  recognised, and reads, listing and `port!` rely on it naming legacy keys
+  and nothing else. konserve never makes such a key (its store keys are
+  lowercase hex UUIDs plus suffixes, see
+  `konserve.impl.defaults/key->store-key`), so this refuses nothing in
+  practice; it makes the invariant hold by construction rather than by
+  konserve's naming."
   ^bytes [^String k]
   (let [ba (.getBytes k StandardCharsets/UTF_8)]
     (when (legacy/legacy-bytes? ba)
@@ -91,25 +96,24 @@
     out))
 
 (defn- split-meta-entry
-  "`{:header :meta}` of a `.meta` entry, or nil for none."
+  "`{:header :meta}` of a `.meta` entry."
   [^bytes entry]
-  (when entry
-    (when (< (alength entry) header-size)
-      (throw (ex-info (str "konserve-rocksdb: a .meta entry is shorter than konserve's "
-                           header-size "-byte header")
-                      {:type :konserve-rocksdb/corrupt-meta-entry
-                       :length (alength entry)})))
-    {:header (Arrays/copyOfRange entry 0 (int header-size))
-     :meta (Arrays/copyOfRange entry (int header-size) (alength entry))}))
+  (when (< (alength entry) header-size)
+    (throw (ex-info (str "konserve-rocksdb: a .meta entry is shorter than konserve's "
+                         header-size "-byte header")
+                    {:type :konserve-rocksdb/corrupt-meta-entry
+                     :length (alength entry)})))
+  {:header (Arrays/copyOfRange entry 0 (int header-size))
+   :meta (Arrays/copyOfRange entry (int header-size) (alength entry))})
 
 (def rocks-db-config
   {:key-encoder encode-key
    :key-decoder decode-key
    :val-encoder check-bytes
    :val-decoder identity
-   ;; Opens an OptimisticTransactionDB, which is what `compare-and-put!` needs to
-   ;; fence a write. It costs nothing otherwise — an OptimisticTransactionDB IS a
-   ;; RocksDB, so every other operation is unchanged.
+   ;; Opens an OptimisticTransactionDB, which is what a fenced write needs. It
+   ;; costs nothing otherwise — an OptimisticTransactionDB IS a RocksDB, so
+   ;; every other operation is unchanged.
    :transactional? true
    :create-if-missing? true})
 
@@ -118,46 +122,268 @@
   (-release [_ env]
     (if (:sync? env) nil (go-try- nil))))
 
-;; `rocksdb/batch` with the same argument: the puts (alternating keys and
-;; values) and deletes land in one atomic write. Not `rocksdb/batch` itself:
-;; clj-rocksdb 0.1.36 gives each batch a `WriteOptions` it never closes, a
-;; native allocation per call, and every write and delete comes here.
-(defn- write-batch! [rdb {puts :put deletes :delete}]
-  (let [enc-key (:key-encoder rdb)
-        enc-val (:val-encoder rdb)]
-    (with-open [wb (WriteBatch.)
-                wo (WriteOptions.)]
-      (doseq [[k v] (partition 2 puts)]
-        (.put wb ^bytes (enc-key k) ^bytes (enc-val v)))
-      (doseq [k deletes]
-        (.delete wb ^bytes (enc-key k)))
-      (.write ^RocksDB (:db rdb) wo wb))))
+;; ---------------------------------------------------------------------------
+;; Raw access. Everything below works on RocksDB keys as bytes; clj-rocksdb's
+;; encoders are only for callers of `rocks-db-config`.
 
-(defrecord RocksDBKV [store db key data]
+(defn- raw ^RocksDB [backing]
+  (:db @(:db backing)))
+
+(defn- raw-get ^bytes [backing ^bytes k]
+  (.get (raw backing) k))
+
+(defn- write!
+  "`puts` ([key value] byte pairs) and `deletes` (keys) in one atomic write.
+  Not `rocksdb/batch`: clj-rocksdb 0.1.36 gives each batch a `WriteOptions`
+  it never closes, a native allocation per call."
+  [backing puts deletes]
+  (with-open [wb (WriteBatch.)
+              wo (WriteOptions.)]
+    (doseq [[^bytes k ^bytes v] puts]
+      (.put wb k (check-bytes v)))
+    (doseq [^bytes k deletes]
+      (.delete wb k))
+    (.write (raw backing) wo wb)))
+
+(defn- write-fenced!
+  "`puts` and `deletes` in one optimistic transaction that commits only if
+  every [key expected] of `fences` still holds `expected` (nil: absent), and
+  nobody writes a fenced key before the commit. True when it committed, false
+  when a fence did not hold.
+
+  The transaction API directly, not `rocksdb/compare-and-put!`: that compares
+  one key and puts, and a write here also deletes the key's legacy entries,
+  and a write over a legacy entry fences both the legacy key it read and the
+  current key it must not find."
+  [backing fences puts deletes]
+  (let [^OptimisticTransactionDB otdb (raw backing)]
+    (with-open [wo (WriteOptions.)
+                ro (ReadOptions.)]
+      (let [^Transaction txn (.beginTransaction otdb wo)]
+        (try
+          ;; `getForUpdate`, so each read is a precondition of the commit: a
+          ;; write by anyone else to a fenced key in between fails the commit.
+          (if (every? (fn [[^bytes k ^bytes expected]]
+                        (let [current (.getForUpdate txn ro k true)]
+                          (if expected
+                            (Arrays/equals current expected)
+                            (nil? current))))
+                      fences)
+            (do (doseq [[^bytes k ^bytes v] puts]
+                  (.put txn k (check-bytes v)))
+                (doseq [^bytes k deletes]
+                  (.delete txn k))
+                (.commit txn)
+                true)
+            (do (.rollback txn) false))
+          (catch RocksDBException e
+            (.rollback txn)
+            (if (contains? #{Status$Code/Busy Status$Code/TryAgain}
+                           (some-> (.getStatus e) .getCode))
+              ;; A commit conflict IS the refusal, not an error to propagate.
+              false
+              (throw e)))
+          (finally (.close txn)))))))
+
+;; ---------------------------------------------------------------------------
+;; Legacy entries
+;;
+;; Up to 0.2.26 every key and value was nippy output. Such an entry is read
+;; where it is and replaced on the next write of its key: read old, write new.
+;; Nothing converts a store as a whole, and nothing has to; `port!` does it on
+;; request.
+;;
+;; - Reads look up the current-format key first, and only when it is absent
+;;   the key's legacy keys (`konserve-rocksdb.legacy`, which decodes exactly
+;;   what konserve-rocksdb froze and nothing else).
+;; - Every write and delete of a key also deletes its legacy entries, value
+;;   and `.meta`, in every legacy encoding, in the same atomic write. So once
+;;   this release has written a key, its legacy entries are gone.
+;; - A store opened without any legacy key never probes for one: no key can
+;;   become legacy later, since nothing writes that format any more.
+;;
+;; A store key can have legacy entries in two encodings: `:released` (every
+;; release) and `:nippy-3-3` (unreleased builds from late 2023 to late 2025,
+;; whose keys releases could not find). If both exist, the one whose metadata
+;; has the later `:last-write` is read, value and metadata together. When that
+;; cannot be told (no `:last-write`, or metadata konserve cannot decode here),
+;; the released one is.
+;;
+;; An entry that cannot be decoded fails reads of its own key only, with
+;; `:konserve-rocksdb/unreadable-legacy-entry`; writing or deleting that key
+;; replaces it.
+
+(defn- legacy-on? [backing]
+  @(:legacy? backing))
+
+(defn- any-legacy-key? [^RocksDB db]
+  (with-open [^RocksIterator it (.newIterator db)]
+    (.seek it (legacy/legacy-prefix))
+    (when-not (.isValid it) (.status it))
+    (boolean (and (.isValid it) (legacy/legacy-bytes? (.key it))))))
+
+(defn- legacy-keys
+  "Every legacy RocksDB key store key `sk` can have: value and `.meta`, in
+  each encoding."
+  [sk]
+  (map second (concat (legacy/key-variants sk) (legacy/key-variants (str sk ".meta")))))
+
+(defn- existing-legacy
+  "[key bytes] of the legacy entries of the store keys `sks` that exist."
+  [backing sks]
+  (if (legacy-on? backing)
+    (let [db (raw backing)]
+      (into []
+            (keep (fn [^bytes k] (when-some [v (.get db k)] [k v])))
+            (mapcat legacy-keys sks)))
+    []))
+
+(defn- legacy-deletes
+  "The legacy keys of `sks` to delete in a write of them: those that exist.
+  Not every possible one: a delete of a key that is not there still leaves
+  a tombstone, and the legacy range is what a store's open seeks through."
+  [backing sks]
+  (mapv first (existing-legacy backing sks)))
+
+(defn- last-write
+  "`:last-write` of a candidate's metadata, if konserve's decoding of it here
+  succeeds."
+  [backing sk {:keys [header meta]}]
+  (when-let [decode-meta @(:meta-decoder backing)]
+    (try
+      (let [lw (:last-write (decode-meta header meta sk))]
+        (when (inst? lw) (inst-ms lw)))
+      (catch Exception _ nil))))
+
+(defn- newest
+  "Of legacy metadata candidates in preference order, the one with the later
+  `:last-write`; the first when that cannot be told for all of them."
+  [backing sk candidates]
+  (let [lws (mapv #(last-write backing sk %) candidates)]
+    (if (every? some? lws)
+      (nth candidates (reduce (fn [best i] (if (> (long (lws i)) (long (lws best))) i best))
+                              0 (range (count candidates))))
+      (first candidates))))
+
+(defn- resolve-meta
+  "Where store key `sk`'s metadata is and what it holds: nil when it has
+  none, else {:source :raw or a legacy encoding, :header, :meta, :fence
+  [rocksdb-key bytes-read]}."
+  [backing ^String sk]
+  (let [mk (str sk ".meta")
+        rk (encode-key mk)]
+    (if-some [entry (raw-get backing rk)]
+      (assoc (split-meta-entry entry) :source :raw :fence [rk entry])
+      (when (legacy-on? backing)
+        (let [candidates (into []
+                               (keep (fn [[enc ^bytes lk]]
+                                       (when-some [ba (raw-get backing lk)]
+                                         (when-some [m (legacy/decode-meta ba sk lk)]
+                                           (assoc m :source enc :fence [lk ba])))))
+                               (legacy/key-variants mk))]
+          (case (count candidates)
+            0 nil
+            1 (first candidates)
+            (newest backing sk candidates)))))))
+
+(defn- read-value-from
+  "Store key `sk`'s value from `source`, as `resolve-meta` named it, so value
+  and metadata come from the same write. With no source (no metadata
+  anywhere), the current value, else the first legacy one."
+  ^bytes [backing ^String sk source]
+  (let [decode (fn [enc]
+                 (let [lk (legacy/key-bytes enc sk)]
+                   (some-> (raw-get backing lk) (legacy/decode-value sk lk))))]
+    (cond
+      (= :raw source) (raw-get backing (encode-key sk))
+      (some? source) (decode source)
+      :else (or (raw-get backing (encode-key sk))
+                (when (legacy-on? backing)
+                  (some (fn [[enc ^bytes lk]]
+                          (when (some? (raw-get backing lk)) (decode enc)))
+                        (legacy/key-variants sk)))))))
+
+(defn- current-value
+  "Store key `sk`'s value, in whichever format it is."
+  ^bytes [backing ^String sk]
+  (or (raw-get backing (encode-key sk))
+      (when (legacy-on? backing)
+        (read-value-from backing sk (:source (resolve-meta backing sk))))))
+
+(defn- value-exists?
+  "Does store key `sk` have a value? A legacy frozen nil (a backup copy of an
+  absent key) does not count, as it never did."
+  [backing ^String sk]
+  (boolean
+   (or (raw-get backing (encode-key sk))
+       (when (legacy-on? backing)
+         (some (fn [[_ ^bytes lk]]
+                 (when-some [v (raw-get backing lk)]
+                   (not (legacy/frozen-nil? v))))
+               (legacy/key-variants sk))))))
+
+(defn- legacy-present?
+  "Does store key `sk` have any legacy entry?"
+  [backing sk]
+  (boolean (seq (existing-legacy backing [sk]))))
+
+;; ---------------------------------------------------------------------------
+;; Blobs
+
+(defn- load-meta!
+  "Resolve `key`'s metadata into the blob's `data`, remembering its source so
+  the value is read from the same write."
+  [backing key data env]
+  (let [r (resolve-meta backing key)]
+    (swap! data merge (select-keys r [:header :meta]) {:source (:source r ::none)})
+    ;; Remember what was read for a fenced `-sync`, and only for one. The read
+    ;; preceding a conditional write carries `:expected-revision` in its env,
+    ;; so we can tell — caching on every read would hold the metadata of every
+    ;; key a store ever touched. The raw bytes, in whichever format they came,
+    ;; since that is what the fence compares.
+    (when (:expected-revision env)
+      (swap! (:read-cache backing) assoc key (or (:fence r) ::absent)))
+    r))
+
+(defn- blob-value [backing key data]
+  (or (:value @data)
+      (let [source (if (contains? @data :source)
+                     (:source @data)
+                     (:source (load-meta! backing key data {}) ::none))
+            value (read-value-from backing key (when-not (= ::none source) source))]
+        (swap! data assoc :value value)
+        value)))
+
+(defrecord RocksDBKV [store key data]
   PBackingBlob
   (-sync [_ env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try-
                  (let [{:keys [header meta value]} @data
                        expected-revision (:expected-revision env)
-                       meta-key (str key ".meta")]
+                       rk-meta (encode-key (str key ".meta"))]
                    (when (and header meta value)
-                     (if expected-revision
+                     (let [puts [[rk-meta (meta-entry header meta)]
+                                 [(encode-key key) value]]]
+                       (if expected-revision
                        ;; FENCED. konserve has already compared the revision it read
                        ;; against the caller's; the transaction closes the window
                        ;; BETWEEN that read and this write, which is the half no
                        ;; counter can do. Both together are the compare-and-set.
                        ;;
-                       ;; The comparison is on the META entry, because that is where
-                       ;; the revision lives — and both entries are written inside
-                       ;; the one transaction that carries it, so a fenced write
-                       ;; cannot leave the metadata ahead of the value.
+                       ;; The fence is on the META entry, because that is where the
+                       ;; revision lives — the bytes `-read-header` read, in whichever
+                       ;; format. Over a legacy entry it also fences the current key,
+                       ;; which must still be absent. Every write of a key deletes its
+                       ;; legacy entries, so any write in between changes a fenced
+                       ;; key. The new entries and the legacy deletes are in the one
+                       ;; transaction, so a fenced write cannot leave the metadata
+                       ;; ahead of the value, or a legacy twin behind.
                        ;;
                        ;; What was read is remembered by `-read-header`, since
                        ;; `-sync` runs on a DIFFERENT blob record than the read did.
                        ;; No entry means no read happened, which for a fenced write
-                       ;; is create-if-absent. The comparison is bytewise, against
-                       ;; the entry's bytes exactly as they were read.
+                       ;; is create-if-absent.
                        ;;
                        ;; THIS ASSUMES ONE IN-FLIGHT FENCED WRITE PER KEY PER
                        ;; BACKING, and that holds because konserve's `go-locked`
@@ -170,66 +396,46 @@
                        ;; independent lock registries over one backing: 55 of 60
                        ;; increments survived. The assumption is doing real work, so
                        ;; it is written down rather than left implicit.
-                       (let [cache (:read-cache store)
-                             expected (get @cache meta-key rocksdb/absent)]
-                         (try
-                           (when-not (rocksdb/compare-and-put!
-                                      db meta-key expected
-                                      {meta-key (meta-entry header meta) key value})
-                             (throw (ex-info (str "Conditional write rejected: the stored metadata is "
-                                                  "not the one this write was derived from.")
-                                             {:type :konserve/revision-mismatch
-                                              :key key
-                                              :expected expected-revision})))
-                           (finally
+                         (let [cache (:read-cache store)
+                               read (get @cache key ::absent)
+                               fences (if (= ::absent read)
+                                        [[rk-meta nil]]
+                                        (let [[^bytes fk fb] read]
+                                          (cond-> [[fk fb]]
+                                            (not (Arrays/equals fk rk-meta)) (conj [rk-meta nil]))))]
+                           (try
+                             (when-not (write-fenced! store fences puts (legacy-deletes store [key]))
+                               (throw (ex-info (str "Conditional write rejected: the stored metadata is "
+                                                    "not the one this write was derived from.")
+                                               {:type :konserve/revision-mismatch
+                                                :key key
+                                                :expected expected-revision})))
+                             (finally
                              ;; Whatever happened, this read is spent.
-                             (swap! cache dissoc meta-key))))
+                               (swap! cache dissoc key))))
                        ;; One write, like the fenced one: as two puts, a delete
                        ;; between them (`multi-dissoc` takes no per-key lock), or
                        ;; a crash, left a value without its metadata.
-                       (write-batch! db {:put [meta-key (meta-entry header meta) key value]})))))))
+                         (write! store puts (legacy-deletes store [key])))))))))
   (-close [_ env]
     (if (:sync? env) (reset! data {}) (go-try- (reset! data {}))))
   (-get-lock [_ env]
     (if (:sync? env) true (go-try- true)))                       ;; May not return nil, otherwise eternal retries
   (-read-header [_ env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (if-let [header (:header @data)]
-                           header
-                           (let [entry (rocksdb/get db (str key ".meta"))
-                                 meta (split-meta-entry entry)]
-                             (swap! data merge meta)
-                             ;; Remember it for a fenced `-sync`, and only for one.
-                             ;; The read preceding a conditional write carries
-                             ;; `:expected-revision` in its env, so we can tell —
-                             ;; caching on every read would hold the metadata of
-                             ;; every key a store ever touched. The raw entry, since
-                             ;; that is what `compare-and-put!` compares.
-                             (when (:expected-revision env)
-                               (swap! (:read-cache store) assoc (str key ".meta")
-                                      (or entry rocksdb/absent)))
-                             (:header meta))))))
+                (go-try- (or (:header @data)
+                             (:header (load-meta! store key data env))))))
   (-read-meta [_ _meta-size env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (if-let [header (:meta @data)]
-                           header
-                           (let [meta (split-meta-entry (rocksdb/get db (str key ".meta")))]
-                             (swap! data merge meta)
-                             (:meta meta))))))
+                (go-try- (or (:meta @data)
+                             (:meta (load-meta! store key data env))))))
   (-read-value [_ _meta-size env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (or (:value @data)
-                             (let [value (rocksdb/get db key)]
-                               (swap! data assoc :value value)
-                               value)))))
+                (go-try- (blob-value store key data))))
   (-read-binary [_ _meta-size locked-cb env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (let [value (or (:value @data)
-                                         (let [value (rocksdb/get db key)]
-                                           (swap! data assoc :value value)
-                                           value))]
-                           (locked-cb {:input-stream (ByteArrayInputStream. value)
-                                       :size         nil})))))
+                (go-try- (locked-cb {:input-stream (ByteArrayInputStream. (blob-value store key data))
+                                     :size         nil}))))
   (-write-header [_ header env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try-
@@ -248,52 +454,134 @@
                  (swap! data assoc :value blob)))))
 
 ;; ---------------------------------------------------------------------------
-;; Stores written with nippy
+;; Listing
 ;;
-;; 0.2.26 and earlier froze every key and value with nippy. A key is looked up
-;; by its bytes, so a store has to be in one format throughout; it is
-;; converted, once, when it is opened, before the store is handed out.
+;; RocksDB's bytewise order puts the legacy keys (all "NPY...") between the
+;; current ones that sort below "N" (store keys starting with a digit) and
+;; above it (starting with a-f). A listing walks that physical order once and
+;; names each entry by its store key: a current key as it is, a legacy key
+;; decoded. A legacy key is left out when it would name a key twice: when its
+;; store key has a current entry (listed at that one's position), or when it
+;; is the `:nippy-3-3` twin of a `:released` one that exists (listed there).
+;; Each of those decisions depends only on the store, not on where a page
+;; starts, so pages compose: every key is listed once, at one fixed position.
 ;;
-;; Every nippy key starts with "NPY" (nippy's header), and no current key
-;; can: konserve's store keys are lowercase hex UUIDs with suffixes, and
-;; `encode-key` refuses that prefix besides. So the legacy keys are exactly
-;; the "NPY" prefix range of RocksDB's bytewise order, and whether any remain
-;; is one seek. The converted keys sort outside that range, so the scan never
-;; meets its own output.
+;; The cursor is that position: the last listed RocksDB key, as the store key
+;; for a current key, and as "NPY:" + hex for a legacy one, which no store key
+;; can look like (`encode-key` refuses the prefix). A page seeks to it and
+;; continues after it, also when it has been deleted since.
 ;;
-;; Each batch of up to 1000 legacy entries is ONE atomic WriteBatch that puts
-;; the converted entries and deletes the legacy ones, so a crash leaves every
-;; legacy entry either converted or untouched, and the next open resumes
-;; where it stopped. A legacy entry that does not thaw to the expected type
-;; (`konserve-rocksdb.legacy`) throws, its batch unwritten: nothing it holds
-;; is deleted, and the open fails rather than hand out a half-read store.
-;; Batches written before it stay converted, which loses nothing.
-;;
-;; A legacy entry beside a current-format entry for the same store key wins,
-;; and replaces it in the same batch that deletes the legacy key. The legacy
-;; one is always the later write: conversion deletes a legacy key in the very
-;; write that creates its converted entry, and this code reads or writes a
-;; store only after converting all of it, so a legacy entry next to a
-;; converted one was written afterwards, by an older release opened on the
-;; (partly) converted store. A crash between batches cannot make such a pair.
-;;
-;; A legacy value or `.meta` entry that thaws to nil (a backup copy of an
-;; absent key) reads as absent, as it did before. RocksDB has no nil value, so
-;; it converts to no entry, deleting a current-format twin by the rule above.
-;;
-;; Unreleased builds from late 2023 to late 2025 ran nippy 3.3.0, which
-;; encoded short strings differently; released versions never found keys
-;; written that way. Such an entry is converted only where no entry in the
-;; released encoding exists for the same key, so it can fill a gap but never
-;; replace what a release wrote.
+;; Pages are fresh iterators, not one snapshot, as before. A key written
+;; during a scan can be missed or listed twice by that scan, and that
+;; includes a legacy key whose first write moves it from the legacy range to
+;; its current position. A key nobody writes during the scan is listed
+;; exactly once.
 
-(def ^:private ^:const migration-batch-size 1000)
+(defn- listed-name
+  "The store key listed for RocksDB key `k`, or nil when `k` is not listed
+  at its position."
+  [backing ^bytes k]
+  (if (legacy/legacy-bytes? k)
+    (let [sk (try (legacy/decode-key k)
+                  (catch clojure.lang.ExceptionInfo e
+                    (log/warn :konserve-rocksdb/unlisted-legacy-key
+                              {:msg "A legacy key that cannot be decoded is left out of the listing."
+                               :raw-key (legacy/hex k) :error (ex-message e)})
+                    nil))]
+      (when (and sk
+                 (not (str/ends-with? sk ".meta"))
+                 (not (str/starts-with? sk "NPY"))
+                 (nil? (raw-get backing (encode-key sk))))
+        (let [released (legacy/key-bytes :released sk)]
+          (when (or (nil? released)
+                    (Arrays/equals k released)
+                    (nil? (raw-get backing released)))
+            sk))))
+    (let [sk (decode-key k)]
+      (when-not (str/ends-with? sk ".meta") sk))))
 
-(defn- legacy-batch
-  "Up to `migration-batch-size` [key value] pairs of legacy entries, in key
-  order, after `cursor` (a raw key) or from the first."
-  [^RocksDB raw ^bytes cursor]
-  (with-open [^RocksIterator it (.newIterator raw)]
+(defn- position->cursor ^String [^bytes k]
+  (if (legacy/legacy-bytes? k)
+    (str "NPY:" (legacy/hex k))
+    (decode-key k)))
+
+(defn- cursor->position ^bytes [^String cursor]
+  (if (str/starts-with? cursor "NPY:")
+    (let [h (subs cursor 4)]
+      (byte-array (map #(unchecked-byte (Integer/parseInt (subs h % (+ % 2)) 16))
+                       (range 0 (count h) 2))))
+    (.getBytes cursor StandardCharsets/UTF_8)))
+
+(defn- key-page
+  "At most `limit` of the store keys `-keys` lists, in the order above,
+  starting after `cursor` (nil starts at the first key). The cursor returned
+  is the position of the page's last key, or nil when the database has no
+  key after it.
+
+  A raw iterator rather than `rocksdb/iterator`, which decodes every value it
+  passes: a page needs keys only, and a value is a whole blob."
+  [backing cursor limit]
+  (with-open [^RocksIterator it (.newIterator (raw backing))]
+    (if (some? cursor)
+      (let [after (cursor->position cursor)]
+        (.seek it after)
+        (when (and (.isValid it) (Arrays/equals after (.key it)))
+          (.next it)))
+      (.seekToFirst it))
+    (loop [ks [] pos nil]
+      (let [valid? (.isValid it)]
+        ;; An iterator also stops on an I/O error; `status` throws it, so a
+        ;; failed seek or step is not mistaken for the end of the keys and a
+        ;; sweep does not end early, reporting success.
+        (when-not valid? (.status it))
+        (cond
+          (= limit (count ks)) {:keys ks :cursor (when valid? pos)}
+          valid? (let [k (.key it)
+                       sk (listed-name backing k)]
+                   (.next it)
+                   (if sk
+                     (recur (conj ks sk) (position->cursor k))
+                     (recur ks pos)))
+          :else {:keys ks :cursor nil})))))
+
+;; ---------------------------------------------------------------------------
+;; port!
+
+(def ^:private ^:const port-attempts 16)
+
+(defn- port-key!
+  "Rewrite store key `sk`'s legacy entries in the current format, in one
+  transaction that also deletes them, fenced on every entry it read so a
+  concurrent write of the key wins. A key that already has a current entry
+  keeps it, as reads do, and only loses its legacy ones. True when something
+  was rewritten or deleted."
+  [backing ^String sk]
+  (loop [attempt 1]
+    (let [legacy (existing-legacy backing [sk])]
+      (if (empty? legacy)
+        false
+        (let [rk (encode-key sk)
+              rk-meta (encode-key (str sk ".meta"))
+              raw-val (raw-get backing rk)
+              raw-meta (raw-get backing rk-meta)
+              fences (into [[rk raw-val] [rk-meta raw-meta]] legacy)
+              puts (if (or raw-val raw-meta)
+                     []
+                     (let [m (resolve-meta backing sk)
+                           v (read-value-from backing sk (:source m))]
+                       (cond-> []
+                         m (conj [rk-meta (meta-entry (:header m) (:meta m))])
+                         v (conj [rk v]))))]
+          (cond
+            (write-fenced! backing fences puts (mapv first legacy)) true
+            (< attempt port-attempts) (recur (inc attempt))
+            :else (throw (ex-info "konserve-rocksdb: port! kept conflicting with writes of a key"
+                                  {:type :konserve-rocksdb/port-conflict :store-key sk}))))))))
+
+(defn- legacy-key-batch
+  "Up to 1000 legacy RocksDB keys after `cursor`, or from the first."
+  [backing ^bytes cursor]
+  (with-open [^RocksIterator it (.newIterator (raw backing))]
     (if cursor
       (do (.seek it cursor)
           (when (and (.isValid it) (Arrays/equals cursor (.key it)))
@@ -302,139 +590,37 @@
     (loop [acc []]
       (let [valid? (.isValid it)]
         (when-not valid? (.status it))
-        (if (and valid?
-                 (< (count acc) migration-batch-size)
-                 (legacy/legacy-bytes? (.key it)))
-          (let [entry [(.key it) (.value it)]]
-            (.next it)
-            (recur (conj acc entry)))
+        (if (and valid? (< (count acc) 1000) (legacy/legacy-bytes? (.key it)))
+          (let [k (.key it)] (.next it) (recur (conj acc k)))
           acc)))))
 
-(defmacro ^:private unconvertible-when-thrown
-  "`body`, with a refusal from the current format's own checks (`encode-key`,
-  `meta-entry`) reported as an unconvertible legacy entry."
-  [store-key & body]
-  `(try
-     ~@body
-     (catch clojure.lang.ExceptionInfo e#
-       (throw (ex-info (str "konserve-rocksdb: cannot convert a legacy (nippy) entry: "
-                            (ex-message e#) ". Nothing in this batch was written.")
-                       (assoc (ex-data e#)
-                              :type :konserve-rocksdb/unreadable-legacy-entry
-                              :reason (:type (ex-data e#))
-                              :store-key ~store-key)
-                       e#)))))
-
-(defn- convert-entry
-  "The current-format value of legacy entry `v` under store key `store-key`,
-  or nil for none."
-  ^bytes [^String store-key ^bytes raw-key ^bytes v]
-  (if (str/ends-with? store-key ".meta")
-    (when-let [{:keys [header meta]} (legacy/thaw-meta v raw-key)]
-      (unconvertible-when-thrown store-key (meta-entry header meta)))
-    (legacy/thaw-value v raw-key)))
-
-(defn- migrate-batch!
-  "Convert `entries` in one atomic write.
-
-  An entry in nippy 3.3.0's encoding is skipped when its converted key exists,
-  in the database or earlier in this batch. Whichever of a pair sorts first,
-  that is enough: a released-encoding twin that sorts after it (short keys:
-  id 105 after 96) is converted later and replaces it; one that sorts before
-  it (128-255 byte keys: id 16 before 96) has been converted already."
-  [^RocksDB raw entries]
-  (with-open [wb (WriteBatch.)
-              wo (WriteOptions.)]
-    (let [written (java.util.HashSet.)]
-      (doseq [[^bytes k ^bytes v] entries]
-        (let [store-key (legacy/thaw-key k)
-              ^bytes new-key (unconvertible-when-thrown store-key (encode-key store-key))
-              obsolete? (not (Arrays/equals k (legacy/released-key-bytes store-key)))
-              superseded? (and obsolete?
-                               (or (.contains written store-key)
-                                   (some? (.get raw new-key))))]
-          (when-not superseded?
-            (if-some [converted (convert-entry store-key k v)]
-              (.put wb new-key converted)
-              (.delete wb new-key))
-            (.add written store-key))
-          (.delete wb k)))
-      (.write raw wo wb))))
-
-(defn migrate-legacy!
-  "Convert every nippy-encoded entry of the open database `rdb` to the current
-  format. Returns the number of legacy entries converted (0 for a store that
-  has none, after one seek)."
-  [rdb]
-  (let [^RocksDB raw (:db rdb)]
-    (loop [cursor nil n 0]
-      (let [entries (legacy-batch raw cursor)]
-        (if (empty? entries)
-          (do (when (pos? n)
-                (log/info :konserve-rocksdb/migrated-legacy-entries {:entries n}))
-              n)
-          (do (when (zero? n)
-                (log/info :konserve-rocksdb/migrating-legacy-entries
-                          {:msg "Converting a store written by konserve-rocksdb 0.2.26 or earlier from nippy to raw bytes. Older releases cannot read it afterwards."}))
-              (migrate-batch! raw entries)
-              (recur (first (peek entries)) (+ n (count entries)))))))))
-
-(defn- open-db [path]
-  (let [rdb (rocksdb/create-db path rocks-db-config)]
-    (try
-      (migrate-legacy! rdb)
-      rdb
-      (catch Throwable t
-        (.close ^Closeable rdb)
-        (throw t)))))
+;; ---------------------------------------------------------------------------
+;; Backing
 
 ;; A RocksDB database always has a CURRENT file. The directory alone says
 ;; nothing: it can be empty, or hold something else.
 (defn- database-exists? [path]
   (.exists (io/file path "CURRENT")))
 
-;; The same physical keys `-keys` lists: everything but the `.meta` entry that
-;; sits beside each blob.
-(defn- listed-key? [k]
-  (not (str/ends-with? k ".meta")))
+(defn- open-db!
+  "Open the database at `path` into the backing, and note whether it holds
+  legacy entries (one seek)."
+  [backing path]
+  (let [rdb (rocksdb/create-db path rocks-db-config)
+        legacy? (try (any-legacy-key? (:db rdb))
+                     (catch Throwable t (.close ^Closeable rdb) (throw t)))]
+    (reset! (:legacy? backing) legacy?)
+    (when legacy?
+      (log/info :konserve-rocksdb/legacy-entries
+                {:msg (str "This store holds entries written by konserve-rocksdb 0.2.26 or earlier. "
+                           "They are read as they are and rewritten in the current format when "
+                           "their key is written; konserve-rocksdb.core/port! rewrites all of them.")
+                 :path path}))
+    (reset! (:db backing) rdb)))
 
-(defn- key-page
-  "At most `limit` of the physical keys `-keys` lists, in RocksDB's key order,
-  starting after `cursor` (nil starts at the first key). The cursor returned is
-  the last key of the page, or nil when the database has no key after it.
-
-  A raw iterator rather than `rocksdb/iterator`, which decodes every value it
-  passes: a page needs keys only, and a value is a whole blob. The cursor is
-  encoded with the database's own key encoder, so the seek lands where the key
-  is or would be: a cursor deleted since the last page still resumes after it.
-  Every page is a fresh iterator, so pages are not one snapshot."
-  [rdb cursor limit]
-  (let [^RocksDB raw (:db rdb)
-        enc-key (:key-encoder rdb)
-        dec-key (:key-decoder rdb)]
-    (with-open [^RocksIterator it (.newIterator raw)]
-      (if (some? cursor)
-        (let [^bytes after (enc-key cursor)]
-          (.seek it after)
-          (when (and (.isValid it) (Arrays/equals after (.key it)))
-            (.next it)))
-        (.seekToFirst it))
-      (loop [ks []]
-        (let [valid? (.isValid it)]
-          ;; An iterator also stops on an I/O error; `status` throws it, so a
-          ;; failed seek or step is not mistaken for the end of the keys and a
-          ;; sweep does not end early, reporting success.
-          (when-not valid? (.status it))
-          (cond
-            (= limit (count ks)) {:keys ks :cursor (when valid? (peek ks))}
-            valid? (let [k (dec-key (.key it))]
-                     (.next it)
-                     (recur (if (listed-key? k) (conj ks k) ks)))
-            :else {:keys ks :cursor nil}))))))
-
-(defrecord RocksDBStore [path db read-cache]
-  ;; RocksDB evaluates the comparison — `compare-and-put!` runs it inside an
-  ;; optimistic transaction whose commit fails if anyone wrote the compared key in
+(defrecord RocksDBStore [path db read-cache legacy? meta-decoder]
+  ;; RocksDB evaluates the comparison — a fenced write runs inside an
+  ;; optimistic transaction whose commit fails if anyone wrote a compared key in
   ;; between. konserve adds no mechanism of its own: no sidecar, no lock.
   protocols/PSelfConditionalWrite
 
@@ -448,27 +634,49 @@
   PBackingStore
   (-create-blob [this store-key env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (RocksDBKV. this @db store-key (atom {})))))
-  ;; Both entries of the blob. Deleting only the value left the `.meta` entry
-  ;; behind for good: no listing shows it, so nothing could reclaim it.
-  (-delete-blob [_ store-key env]
+                (go-try- (RocksDBKV. this store-key (atom {})))))
+  ;; Both entries of the blob, in both formats. Deleting only the value left
+  ;; the `.meta` entry behind for good: no listing shows it, so nothing could
+  ;; reclaim it.
+  (-delete-blob [this store-key env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (write-batch! @db {:delete [store-key (str store-key ".meta")]}))))
-  (-blob-exists? [_ store-key env]
+                (go-try- (write! this [] (into [(encode-key store-key)
+                                                (encode-key (str store-key ".meta"))]
+                                               (legacy-deletes this [store-key]))))))
+  (-blob-exists? [this store-key env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (rocksdb/get @db store-key))))
-  ;; A copy of an absent key leaves `to` absent. RocksDB has no nil value to
-  ;; store; under nippy this put a frozen nil, which read back as absent too.
-  (-copy [_ from to env]
+                (go-try- (value-exists? this store-key))))
+  ;; A copy of an absent key leaves `to` absent. Under nippy this put a frozen
+  ;; nil, which read back as absent too. Only the value is copied, as before.
+  ;;
+  ;; konserve copies a key to its backup before writing it. A legacy value
+  ;; that cannot be decoded has no current-format copy, and refusing would
+  ;; refuse the write that replaces it, so there is no backup then: the write
+  ;; itself is one atomic batch either way.
+  (-copy [this from to env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (if-some [v (rocksdb/get @db from)]
-                           (rocksdb/put @db to v)
-                           (write-batch! @db {:delete [to]})))))
-  (-atomic-move [_ from to env]
+                (go-try- (let [v (try (current-value this from)
+                                      (catch clojure.lang.ExceptionInfo e
+                                        (if (= :konserve-rocksdb/unreadable-legacy-entry
+                                               (:type (ex-data e)))
+                                          (do (log/warn :konserve-rocksdb/no-backup-of-unreadable-entry
+                                                        {:store-key from :error (ex-message e)})
+                                              nil)
+                                          (throw e))))
+                               rk (encode-key to)]
+                           (write! this
+                                   (if v [[rk v]] [])
+                                   (cond-> (legacy-deletes this [to]) (nil? v) (conj rk)))))))
+  ;; Moves the value only, as it always has; see the PR's follow-up note on
+  ;; `:in-place? false`.
+  (-atomic-move [this from to env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (if-some [v (rocksdb/get @db from)]
-                           (write-batch! @db {:put [to v] :delete [from]})
-                           (write-batch! @db {:delete [to from]})))))
+                (go-try- (let [v (current-value this from)
+                               rk (encode-key to)]
+                           (write! this
+                                   (if v [[rk v]] [])
+                                   (cond-> (into [(encode-key from)] (legacy-deletes this [from to]))
+                                     (nil? v) (conj rk)))))))
   (-migratable [_ _key _store-key env]
     (if (:sync? env) nil (go-try- nil)))
   (-migrate [_backing _migration-key _key-vec _serializer _read-handlers _write-handlers env]
@@ -478,10 +686,10 @@
   ;; RocksDB's `create_if_missing` makes only the LAST directory of the path,
   ;; so `a/b` with no `a` failed with "While mkdir if missing: ... No such
   ;; file or directory". The parents are made here, as the file backend does.
-  (-create-store [_ env]
+  (-create-store [this env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (some-> (io/file path) .getAbsoluteFile .getParentFile .mkdirs)
-                         (reset! db (open-db path)))))
+                         (open-db! this path))))
   ;; `connect-default-store` asks the BACKING whether the store exists, then
   ;; opens it (`-open-store`) or creates it (`-create-store`). The
   ;; `store/-store-exists?` multimethod below asks for a config, before there
@@ -495,63 +703,63 @@
   (-delete-store [_ env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (rocksdb/destroy-db path))))
-  (-keys [_ env]
+  (-keys [this env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (->> (rocksdb/iterator @db)
-                              (map first)
-                              (filter listed-key?)))))
+                (go-try- (loop [cursor nil acc []]
+                           (let [{ks :keys next-cursor :cursor} (key-page this cursor 1000)
+                                 acc (into acc ks)]
+                             (if next-cursor (recur next-cursor acc) acc))))))
 
   ;; One page of what `-keys` lists, so `konserve.gc/sweep!` reads key
   ;; metadata a page at a time. Batch deletion needs nothing here: konserve
   ;; derives it from `-multi-delete-blobs` below for an in-place store.
   PKeyPageBackingStore
-  (-key-page-blobs [_ cursor env]
+  (-key-page-blobs [this cursor env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (key-page @db cursor (:limit env 1000)))))
+                (go-try- (key-page this cursor (:limit env 1000)))))
 
   ;; `-create-store` also OPENS the database handle, so an existing store needs
   ;; this to get one: `connect-default-store` calls `-create-store` only for a
   ;; missing store. Without it, every operation on a reopened store reaches a
   ;; nil handle.
   PBackingOpen
-  (-open-store [_ env]
+  (-open-store [this env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (reset! db (open-db path)))))
+                (go-try- (open-db! this path))))
 
   PMultiWriteBackingStore
-  (-multi-write-blobs [_ store-key-values env]
+  (-multi-write-blobs [this store-key-values env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try-
                  (if (empty? store-key-values)
                    {}
-                   ;; Build batch with all puts: both key (value) and key.meta (header+meta)
+                   ;; One batch: both entries of every key, and the deletes of
+                   ;; their legacy entries.
                    (let [puts (mapcat (fn [[store-key {:keys [header meta value]}]]
-                                        ;; Put value at key, put header+meta at key.meta
-                                        [store-key value
-                                         (str store-key ".meta") (meta-entry header meta)])
+                                        [[(encode-key store-key) value]
+                                         [(encode-key (str store-key ".meta")) (meta-entry header meta)]])
                                       store-key-values)]
-                     (write-batch! @db {:put puts})
-                     ;; Return success map
+                     (write! this puts (legacy-deletes this (map first store-key-values)))
                      (into {} (map (fn [[store-key _]] [store-key true]) store-key-values)))))))
 
-  (-multi-delete-blobs [_ store-keys env]
+  (-multi-delete-blobs [this store-keys env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try-
                  (if (empty? store-keys)
                    {}
                    ;; Which keys existed is only the answer; both entries of
-                   ;; EVERY requested key are deleted. konserve's batch deletion
-                   ;; reports each key it hands here as deleted, and a `.meta`
-                   ;; entry can outlive its value (a `-delete-blob` before it
-                   ;; deleted both), so skipping absent values would leave it.
-                   (let [existing-keys (into #{}
-                                             (filter #(rocksdb/get @db %))
+                   ;; EVERY requested key are deleted, in both formats. konserve's
+                   ;; batch deletion reports each key it hands here as deleted,
+                   ;; and a `.meta` entry can outlive its value (a `-delete-blob`
+                   ;; before it deleted both), so skipping absent values would
+                   ;; leave it.
+                   (let [existing-keys (into #{} (filter #(value-exists? this %)) store-keys)
+                         deletes (into (into [] (mapcat (fn [store-key]
+                                                          [(encode-key store-key)
+                                                           (encode-key (str store-key ".meta"))]))
                                              store-keys)
-                         deletes (mapcat (fn [store-key]
-                                           [store-key (str store-key ".meta")])
-                                         store-keys)]
-                     (write-batch! @db {:delete deletes})
-                     ;; Return map showing which keys existed
+                                       (legacy-deletes this store-keys))]
+                     (write! this [] deletes)
                      (into {} (map (fn [k] [k (contains? existing-keys k)]) store-keys)))))))
 
   PMultiReadBackingStore
@@ -560,21 +768,77 @@
                 (go-try-
                  (if (empty? store-keys)
                    {}
-                   ;; Fetch all keys and meta keys in one multi-get call
-                   (let [all-keys (mapcat (fn [k] [k (str k ".meta")]) store-keys)
-                         results (rocksdb/multi-get @db all-keys)]
-                     ;; Build sparse map of store-key -> RocksDBKV with pre-populated data
-                     (reduce (fn [acc store-key]
-                               (let [value (get results store-key)
-                                     meta-data (split-meta-entry (get results (str store-key ".meta")))]
-                                 (if (and value meta-data)
-                                   ;; Create blob with pre-populated data atom
-                                   (let [blob (RocksDBKV. this @db store-key
-                                                          (atom (assoc meta-data :value value)))]
-                                     (assoc acc store-key blob))
-                                   acc)))
+                   ;; Current entries in one multi-get, as blobs with their data.
+                   ;; A key with legacy entries instead gets a blob that resolves
+                   ;; them when read, so an unreadable one fails only its key.
+                   (let [all-keys (ArrayList. ^java.util.Collection
+                                   (mapcat (fn [k] [(encode-key k) (encode-key (str k ".meta"))])
+                                           store-keys))
+                         results (vec (.multiGetAsList (raw this) all-keys))]
+                     (reduce (fn [acc [i store-key]]
+                               (let [value (results (* 2 i))
+                                     entry (results (inc (* 2 i)))]
+                                 (cond
+                                   (and value entry)
+                                   (assoc acc store-key
+                                          (RocksDBKV. this store-key
+                                                      (atom (assoc (split-meta-entry entry)
+                                                                   :value value :source :raw))))
+
+                                   (and (nil? value) (nil? entry) (legacy-present? this store-key))
+                                   (assoc acc store-key (RocksDBKV. this store-key (atom {})))
+
+                                   :else acc)))
                              {}
-                             store-keys)))))))
+                             (map-indexed vector store-keys))))))))
+
+(defn- -port!
+  [backing]
+  (loop [cursor nil ported 0 failed []]
+    (let [batch (legacy-key-batch backing cursor)]
+      (if (empty? batch)
+        (do (when (and (empty? failed) (not (any-legacy-key? (raw backing))))
+              (reset! (:legacy? backing) false))
+            {:ported ported :failed failed})
+        (let [[ported failed]
+              (reduce (fn [[ported failed] ^bytes k]
+                        (try
+                          (let [sk (legacy/decode-key k)
+                                base (if (str/ends-with? sk ".meta")
+                                       (subs sk 0 (- (count sk) 5))
+                                       sk)]
+                            [(if (port-key! backing base) (inc ported) ported) failed])
+                          (catch clojure.lang.ExceptionInfo e
+                            [ported (conj failed {:raw-key (legacy/hex k)
+                                                  :store-key (:store-key (ex-data e))
+                                                  :error (ex-message e)})])))
+                      [ported failed]
+                      batch)]
+          (recur (peek batch) (long ported) failed))))))
+
+(defn port!
+  "Rewrite every remaining legacy (nippy) entry of `store`, a connected
+  konserve-rocksdb store, in the current format. Optional: reads and writes
+  work without it. Each store key is one transaction, fenced against
+  concurrent writes, so it can run while the store is in use; keys stream in
+  batches of 1000, so memory stays bounded.
+
+  Returns {:ported n, :failed [{:raw-key :store-key :error} ...]}: entries
+  that cannot be decoded are left as they are, reported, and skipped. Once
+  nothing legacy is left, the store stops probing for legacy keys."
+  [store]
+  (-port! (or (:backing store) store)))
+
+(defn- meta-decoder
+  "Decodes a blob's metadata the way konserve's read path does, for telling
+  which of two legacy twins was written last."
+  [{:keys [serializers read-handlers config]}]
+  (fn [^bytes header ^bytes meta store-key]
+    (let [[version serializer compressor encryptor] (parse-header header serializers)
+          enc (encryptor (:encryptor config))
+          plain (protocols/-decrypt enc meta (associated-data version store-key :meta) {:sync? true})]
+      (with-open [in (ByteArrayInputStream. ^bytes plain)]
+        (protocols/-deserialize (compressor serializer) read-handlers in)))))
 
 (defn connect-rocksdb-store
   "Connect a konserve store backed by RocksDB.
@@ -591,7 +855,7 @@
   spelling look supported; removed."
   [path & {:keys [opts config] :as params}]
   (let [complete-opts (merge {:sync? true} opts)
-        backing (RocksDBStore. path (atom nil) (atom {}))
+        backing (RocksDBStore. path (atom nil) (atom {}) (atom false) (atom nil))
         store-config (merge {:default-serializer :FressianSerializer
                              :buffer-size        (* 1024 1024)}
                             (dissoc params :opts :config)
@@ -600,12 +864,20 @@
                              :config (merge {:sync-blob? true
                                              :in-place? true
                                              :lock-blob? true}
-                                            config)})]
-    (connect-default-store backing store-config)))
+                                            config)})
+        ;; The backing decodes metadata only to order legacy twins, with the
+        ;; store's own serializers, handlers and encryptor.
+        attach (fn [s]
+                 (when (map? s) (reset! (:meta-decoder backing) (meta-decoder s)))
+                 s)
+        connected (connect-default-store backing store-config)]
+    (if (:sync? complete-opts)
+      (attach connected)
+      (async/go (attach (async/<! connected))))))
 
 (defn delete-rocksdb-store [path & {:keys [opts]}]
   (let [complete-opts (merge {:sync? true} opts)
-        backing (RocksDBStore. path (atom nil) (atom {}))]
+        backing (RocksDBStore. path (atom nil) (atom {}) (atom false) (atom nil))]
     (-delete-store backing complete-opts)))
 
 (defn release-rocksdb [store]

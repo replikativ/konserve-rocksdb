@@ -1,26 +1,42 @@
 (ns konserve-rocksdb.legacy-test
-  "Stores written with nippy (konserve-rocksdb 0.2.26 and earlier) open, are
-   converted to the raw-byte format, and keep every key. The fixtures are
-   bytes written by released code; fixtures/*.clj are the scripts that wrote
-   them."
+  "Entries written with nippy (konserve-rocksdb 0.2.26 and earlier) are read
+   where they are, by a decoder that knows only what konserve-rocksdb froze,
+   and replaced by the current format when their key is written.
+
+   nippy is on the test classpath only, as the oracle: the fixtures are bytes
+   frozen by nippy 3.1.1, 3.3.0, 3.4.2 and 3.10.0 and a store written by the
+   released 0.2.26 jar; fixtures/*.clj are the scripts that wrote them."
   (:require [clj-rocksdb]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.test :refer [deftest testing is]]
             [konserve.core :as k]
-            [konserve.impl.storage-layout :refer [header-size]]
+            [konserve.impl.defaults :refer [key->store-key]]
+            [konserve.impl.storage-layout :as layout :refer [header-size]]
             [konserve-rocksdb.core :as core :refer [connect-rocksdb-store release-rocksdb]]
             [konserve-rocksdb.legacy :as legacy]
             [taoensso.nippy :as nippy])
   (:import (java.nio.charset StandardCharsets)
            (java.nio.file Files)
            (java.nio.file.attribute FileAttribute)
-           (java.util Arrays Base64)
-           (java.util.zip ZipInputStream)
+           (java.util Arrays Base64 Random)
+           (java.util.zip GZIPInputStream ZipInputStream)
            (org.rocksdb Options RocksDB RocksIterator)))
 
 (defn- pattern [n] (byte-array (map #(unchecked-byte (* 7 %)) (range n))))
-(defn- noise [n] (let [ba (byte-array n)] (.nextBytes (java.util.Random. 42) ba) ba))
+(defn- noise [n] (let [ba (byte-array n)] (.nextBytes (Random. 42) ba) ba))
+(defn- utf8 ^bytes [^String s] (.getBytes s StandardCharsets/UTF_8))
+(defn- str-of ^String [^bytes ba] (String. ba StandardCharsets/UTF_8))
+
+(defn- same? [a b]
+  (cond (bytes? a) (and (bytes? b) (Arrays/equals ^bytes a ^bytes b))
+        (map? a) (and (map? b) (= (set (keys a)) (set (keys b)))
+                      (every? #(same? (get a %) (get b %)) (keys a)))
+        :else (= a b)))
+
+;; ---------------------------------------------------------------------------
+;; Stores on disk
 
 (defn- temp-dir ^java.io.File []
   (.toFile (Files/createTempDirectory "krdb-legacy" (make-array FileAttribute 0))))
@@ -31,11 +47,11 @@
   (.delete f))
 
 (defn- unzip-fixture
-  "The zipped store fixture `resource`, extracted into a fresh directory: RocksDB
-   writes to a database it opens, and the fixture must stay as released."
-  ^java.io.File [resource]
+  "The zipped store fixture, extracted into a fresh directory: RocksDB writes
+   to a database it opens, and the fixture must stay as released."
+  ^java.io.File []
   (let [dir (temp-dir)]
-    (with-open [in (ZipInputStream. (io/input-stream (io/resource resource)))]
+    (with-open [in (ZipInputStream. (io/input-stream (io/resource "konserve_rocksdb/fixtures/konserve-rocksdb-0.2.26-store.zip")))]
       (loop []
         (when-let [e (.getNextEntry in)]
           (let [f (io/file dir (.getName e))]
@@ -48,7 +64,7 @@
 
 (defn- raw-entries
   "Every [key value] of the database at `path`, as raw bytes, through RocksDB
-   itself."
+   itself. The database must be closed."
   [path]
   (with-open [opts (Options.)
               db (RocksDB/openReadOnly opts (str path))
@@ -60,9 +76,28 @@
         acc))))
 
 (defn- raw-keys [path] (mapv first (raw-entries path)))
+(defn- legacy-count [path] (count (filter legacy/legacy-bytes? (raw-keys path))))
 
-(defn- utf8 ^bytes [^String s] (.getBytes s StandardCharsets/UTF_8))
-(defn- str-of ^String [^bytes ba] (String. ba StandardCharsets/UTF_8))
+(defn- raw-edit!
+  "Put [k v] pairs and delete keys in the closed database at `path`."
+  [path puts deletes]
+  (with-open [opts (doto (Options.) (.setCreateIfMissing true))
+              db (RocksDB/open opts (str path))]
+    (doseq [[^bytes k ^bytes v] puts] (.put db k v))
+    (doseq [^bytes k deletes] (.delete db k))))
+
+(defn- same-entries? [a b]
+  (and (= (count a) (count b))
+       (every? true? (map (fn [[k1 v1] [k2 v2]]
+                            (and (Arrays/equals ^bytes k1 ^bytes k2)
+                                 (Arrays/equals ^bytes v1 ^bytes v2)))
+                          a b))))
+
+(defmacro ^:private with-store [[sym path] & body]
+  `(let [~sym (connect-rocksdb-store (str ~path))]
+     (try ~@body (finally (release-rocksdb ~sym)))))
+
+(def ^:private sync {:sync? true})
 
 ;; What fixtures/write_store.clj wrote with konserve-rocksdb 0.2.26.
 (def ^:private expected
@@ -83,64 +118,289 @@
                       (let [out (java.io.ByteArrayOutputStream.)]
                         (io/copy input-stream out)
                         (.toByteArray out)))
-          {:sync? true}))
+          sync))
 
-(defn- check-contents [store]
-  (is (= (set (concat (keys expected) (keys expected-binary)))
-         (set (map :key (k/keys store {:sync? true}))))
-      "every key is listed, and :gone stays gone")
-  (doseq [[key v] expected]
-    (is (= v (k/get store key nil {:sync? true})) (str "value of " (pr-str key))))
-  (doseq [[key ^bytes v] expected-binary]
-    (is (Arrays/equals v ^bytes (bget store key)) (str "binary value of " (pr-str key)))))
+(defn- check-contents
+  ([store] (check-contents store expected))
+  ([store expected]
+   (is (= (set (concat (keys expected) (keys expected-binary)))
+          (set (map :key (k/keys store sync))))
+       "every key is listed, and :gone stays gone")
+   (doseq [[key v] expected]
+     (is (= v (k/get store key nil sync)) (str "value of " (pr-str key))))
+   (doseq [[key ^bytes v] expected-binary]
+     (is (Arrays/equals v ^bytes (bget store key)) (str "binary value of " (pr-str key))))))
 
-(deftest a-store-written-by-0-2-26-opens-with-every-key
-  (let [dir (unzip-fixture "konserve_rocksdb/fixtures/konserve-rocksdb-0.2.26-store.zip")
-        path (str dir)]
+(defn- legacy-keys-of
+  "The legacy RocksDB keys of `key`'s value and `.meta` entries, released
+  encoding."
+  [key]
+  (let [sk (key->store-key key)]
+    [(legacy/key-bytes :released sk) (legacy/key-bytes :released (str sk ".meta"))]))
+
+;; ---------------------------------------------------------------------------
+;; The 0.2.26 store
+
+(deftest a-store-written-by-0-2-26-reads-without-conversion
+  (let [dir (unzip-fixture)]
     (try
-      (testing "the fixture really is nippy-encoded"
-        (let [ks (raw-keys path)]
-          (is (seq ks))
-          (is (every? legacy/legacy-bytes? ks))))
-      (let [store (connect-rocksdb-store path)]
-        (try
-          (testing "opening converts it, and every key and value reads back"
-            (check-contents store)
-            (is (not-any? legacy/legacy-bytes? (raw-keys path))
-                "no nippy key is left"))
-          (testing "converted entries are in the raw format"
-            (let [entries (raw-entries path)]
-              (is (every? #(re-matches #"[0-9a-f-]{36}\.ksv(\.meta)?" (str-of (first %))) entries)
-                  "keys are konserve's store keys as UTF-8")
-              (doseq [[k ^bytes v] entries
-                      :when (.endsWith (str-of k) ".meta")]
-                (is (= 1 (aget v 0)) "a .meta entry starts with konserve's header (layout version 1)")
-                (is (= (- (alength v) header-size)
-                       (.getInt (java.nio.ByteBuffer/wrap v) 4))
-                    "and the header's meta size is the rest of the entry"))))
-          (testing "the converted store takes writes, including fenced ones"
-            (k/assoc store :after 42 {:sync? true})
-            (is (= 42 (k/get store :after nil {:sync? true})))
-            (k/update-in store [:small :a] inc {:sync? true})
-            (is (= 3 (k/get-in store [:small :a] nil {:sync? true}))))
-          (finally (release-rocksdb store))))
-      (testing "reopening finds nothing left to convert"
-        (let [store (connect-rocksdb-store path)]
-          (try
-            (is (= 3 (k/get-in store [:small :a] nil {:sync? true})))
-            (is (= 0 (core/migrate-legacy! @(:db (:backing store)))))
-            (finally (release-rocksdb store)))))
+      (let [before (raw-entries dir)]
+        (testing "the fixture really is nippy-encoded"
+          (is (seq before))
+          (is (every? (comp legacy/legacy-bytes? first) before)))
+        (with-store [store dir]
+          (check-contents store))
+        (is (same-entries? before (raw-entries dir))
+            "reading changed nothing on disk"))
+      (testing "a write converts exactly that key"
+        (let [before (set (map legacy/hex (raw-keys dir)))]
+          (with-store [store dir]
+            (k/update-in store [:small :a] inc sync)
+            (is (= 3 (k/get-in store [:small :a] nil sync))))
+          (let [after (raw-keys dir)
+                sk (key->store-key :small)
+                removed (remove (set (map legacy/hex after)) before)]
+            (is (= (set (map legacy/hex (legacy-keys-of :small))) (set removed))
+                "its legacy value and .meta entries are gone, and no other")
+            (is (= #{sk (str sk ".meta")}
+                   (set (map str-of (remove legacy/legacy-bytes? after))))
+                "it has current-format entries, and nothing else does")
+            (doseq [[k ^bytes v] (raw-entries dir)
+                    :when (= (str sk ".meta") (str-of k))]
+              (is (= 1 (aget v 0)) "a .meta entry starts with konserve's header (layout version 1)")
+              (is (= (- (alength v) header-size) (.getInt (java.nio.ByteBuffer/wrap v) 4))
+                  "and holds exactly the meta size the header announces")))
+          (with-store [store dir]
+            (check-contents store (assoc-in expected [:small :a] 3)))))
+      (testing "deleting a legacy key deletes both of its entries"
+        (with-store [store dir]
+          (k/dissoc store :m1 sync)
+          (is (nil? (k/get store :m1 nil sync)))
+          (is (not (k/exists? store :m1 sync)))
+          (is (not (contains? (set (map :key (k/keys store sync))) :m1))))
+        (let [ks (set (map legacy/hex (raw-keys dir)))]
+          (is (not-any? ks (map legacy/hex (legacy-keys-of :m1))))))
+      (finally (delete-tree dir)))))
+
+(deftest port-rewrites-every-legacy-entry
+  (let [dir (unzip-fixture)]
+    (try
+      (with-store [store dir]
+        (is (true? @(:legacy? (:backing store))))
+        (let [{:keys [ported failed]} (core/port! store)]
+          (is (= (+ (count expected) (count expected-binary)) ported)
+              "one per store key with entries")
+          (is (empty? failed)))
+        (is (false? @(:legacy? (:backing store))) "nothing left to probe for")
+        (check-contents store)
+        (is (= {:ported 0 :failed []} (core/port! store)) "a second run has nothing to do"))
+      (is (zero? (legacy-count dir)) "the store is fully in the current format")
+      (with-store [store dir]
+        (is (false? @(:legacy? (:backing store))))
+        (check-contents store))
       (finally (delete-tree dir)))))
 
 ;; ---------------------------------------------------------------------------
-;; The reader against nippy's own bytes
+;; Listing and paging over a mixed store
 
-(defn- samples [version]
-  (into {}
-        (map (fn [[k s]] [k (.decode (Base64/getDecoder) ^String s)]))
-        (edn/read-string (slurp (io/resource (str "konserve_rocksdb/fixtures/nippy-" version ".edn"))))))
+(defn- pages [backing limit]
+  (loop [cursor nil acc [] n 0]
+    (assert (< n 10000))
+    (let [p (layout/-key-page-blobs backing cursor {:sync? true :limit limit})]
+      (is (<= (count (:keys p)) limit))
+      (when (:cursor p) (is (not= cursor (:cursor p)) "the cursor moves"))
+      (if-let [c (:cursor p)] (recur c (conj acc p) (inc n)) (conj acc p)))))
+
+(deftest listing-and-paging-a-mixed-store
+  (let [dir (unzip-fixture)
+        small (key->store-key :small)]
+    (try
+      ;; A twin of :small in nippy 3.3.0's encoding, sorting apart from it.
+      (let [[_ v] (first (filter #(Arrays/equals ^bytes (first %) (legacy/key-bytes :released small))
+                                 (raw-entries dir)))]
+        (raw-edit! dir [[(legacy/key-bytes :nippy-3-3 small) v]] []))
+      (with-store [store dir]
+        ;; Current-format keys, some sorting before the legacy range and some
+        ;; after it, and some legacy keys rewritten.
+        (doseq [i (range 40)] (k/assoc store [:new i] i sync))
+        (k/assoc store :m2 "rewritten" sync)
+        (k/assoc store "string-key" [4 5 6] sync)
+        (let [backing (:backing store)
+              listed (vec (layout/-keys backing sync))
+              logical (set (map :key (k/keys store sync)))]
+          (is (= (count listed) (count (set listed))) "-keys lists every store key once")
+          (is (= (into (set (concat (keys expected) (keys expected-binary)))
+                       (map (fn [i] [:new i]) (range 40)))
+                 logical))
+          (is (some #(str/starts-with? % "NPY:") (map :cursor (pages backing 1)))
+              "the scan passes through the legacy range")
+          (doseq [limit [1 2 3 5 7 100]]
+            (is (= listed (vec (mapcat :keys (pages backing limit))))
+                (str "pages of " limit " list the same keys in the same order")))
+          (testing "a cursor deleted since its page resumes after it, in either range"
+            (let [ps (pages backing 3)]
+              (doseq [[p next-p] (map vector ps (rest ps))
+                      :let [c (:cursor p)]
+                      :when (and c (str/starts-with? c "NPY:"))]
+                (is (= (:keys next-p) (:keys (layout/-key-page-blobs backing c {:sync? true :limit 3})))))))))
+      (finally (delete-tree dir)))))
+
+;; ---------------------------------------------------------------------------
+;; Twins in the two legacy encodings, and conditional writes
+
+(defn- current-entries
+  "[value-bytes meta-entry-bytes] of `key` as written by this release into a
+   fresh store at `dir`, `value` first written and then each of `values`
+   after a pause, returning the entries after each write."
+  [dir key values]
+  (with-store [store dir]
+    (vec (for [v values]
+           (do (Thread/sleep 5)
+               (k/assoc store key v sync)
+               (let [^RocksDB db (:db @(:db (:backing store)))
+                     sk (key->store-key key)]
+                 [(.get db (utf8 sk)) (.get db (utf8 (str sk ".meta")))]))))))
+
+(defn- as-legacy
+  "Value and .meta entries of `key` frozen like 0.2.26 did, in `encoding`."
+  [key encoding [^bytes value ^bytes entry]]
+  (let [sk (key->store-key key)]
+    [[(legacy/key-bytes encoding sk) (nippy/freeze value)]
+     [(legacy/key-bytes encoding (str sk ".meta"))
+      (nippy/freeze {:header (Arrays/copyOfRange entry 0 (int header-size))
+                     :meta (Arrays/copyOfRange entry (int header-size) (alength entry))})]]))
+
+(defn- make-legacy!
+  "Turn `key`'s current entries in the closed store at `dir` into legacy ones:
+   one generation per [encoding entries]."
+  [dir key generations]
+  (let [sk (key->store-key key)]
+    (raw-edit! dir
+               (mapcat (fn [[enc entries]] (as-legacy key enc entries)) generations)
+               [(utf8 sk) (utf8 (str sk ".meta"))])))
+
+(deftest twins-the-newer-write-wins
+  (doseq [[older newer] [[:released :nippy-3-3] [:nippy-3-3 :released]]]
+    (testing (str (name newer) " written after " (name older))
+      (let [dir (temp-dir)]
+        (try
+          (let [[old new] (current-entries dir :t ["old" "new"])]
+            (make-legacy! dir :t [[older old] [newer new]]))
+          (is (= 4 (legacy-count dir)))
+          (with-store [store dir]
+            (is (= "new" (k/get store :t nil sync)) "value and metadata of the later write")
+            (is (= [:t] (mapv :key (k/keys store sync))) "listed once")
+            (k/assoc store :t "newest" sync)
+            (is (= "newest" (k/get store :t nil sync))))
+          (is (zero? (legacy-count dir)) "a write deletes both twins")
+          (finally (delete-tree dir)))))))
+
+(deftest conditional-writes-against-a-legacy-entry
+  (let [dir (temp-dir)]
+    (try
+      (let [[e] (current-entries dir :c [1])]
+        (make-legacy! dir :c [[:released e]]))
+      (with-store [store dir]
+        (let [r (k/revision store :c sync)]
+          (is (some? r) "the legacy metadata carries a revision")
+          (k/assoc store :c 2 (assoc sync :expected-revision r))
+          (is (= 2 (k/get store :c nil sync)))
+          (is (thrown? clojure.lang.ExceptionInfo
+                       (k/assoc store :c 3 (assoc sync :expected-revision r)))
+              "the revision read from the legacy entry is spent")))
+      (is (zero? (legacy-count dir)) "the fenced write deleted the legacy entries")
+      (finally (delete-tree dir))))
+  (testing "a write landing between the read of a legacy entry and the fenced write fails it"
+    (let [dir (temp-dir)]
+      (try
+        (let [[e] (current-entries dir :c [1])]
+          (make-legacy! dir :c [[:released e]]))
+        (with-store [store dir]
+          (let [backing (:backing store)
+                sk (key->store-key :c)
+                env (assoc sync :expected-revision 1)
+                reader (layout/-create-blob backing sk sync)
+                header (layout/-read-header reader env)
+                meta (layout/-read-meta reader 0 sync)]
+            (is (some? header) "read from the legacy entry")
+            ;; Someone else writes the key: legacy entries go, current ones come.
+            (k/assoc store :c 5 sync)
+            (let [writer (layout/-create-blob backing sk sync)]
+              (layout/-write-header writer header sync)
+              (layout/-write-meta writer meta sync)
+              (layout/-write-value writer (byte-array 3) 0 sync)
+              (is (= :konserve/revision-mismatch
+                     (try (layout/-sync writer env) nil
+                          (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))))
+          (is (= 5 (k/get store :c nil sync)) "the other write stands"))
+        (finally (delete-tree dir))))))
+
+;; ---------------------------------------------------------------------------
+;; Unreadable entries and envelopes, at the store
+
+(defrecord SomeRecord [x])
+
+(deftest an-unreadable-legacy-entry-fails-only-its-own-key
+  (let [dir (unzip-fixture)
+        [vk] (legacy-keys-of :m3)]
+    (try
+      (raw-edit! dir [[vk (nippy/freeze (->SomeRecord 1))]] [])
+      (with-store [store dir]
+        (let [e (try (k/get store :m3 nil sync) nil
+                     (catch Exception e e))
+              data (some ex-data (take-while some? (iterate ex-cause e)))]
+          (is (= :konserve-rocksdb/unreadable-legacy-entry
+                 (some #(:type (ex-data %)) (take-while some? (iterate ex-cause e)))))
+          (is (some? data)))
+        (testing "every other key reads, and the key is still listed"
+          (doseq [[key v] (dissoc expected :m3)]
+            (is (= v (k/get store key nil sync))))
+          (is (contains? (set (map :key (k/keys store sync))) :m3)))
+        (testing "port! reports it and rewrites the rest"
+          (let [{:keys [failed]} (core/port! store)]
+            (is (= [(key->store-key :m3)] (distinct (map :store-key failed))))
+            (is (true? @(:legacy? (:backing store))) "still probing: it is still there")))
+        (testing "deleting the key removes it, after which it is an ordinary key"
+          ;; `k/assoc` over it would fail: konserve reads the old value first.
+          (k/dissoc store :m3 sync)
+          (k/assoc store :m3 :fixed sync)
+          (is (= :fixed (k/get store :m3 nil sync)))))
+      (is (zero? (legacy-count dir)))
+      (finally (delete-tree dir)))))
+
+(deftest legacy-values-in-every-envelope-read-back
+  (doseq [[envelope opts] {:lz4 {:compressor nippy/lz4-compressor}
+                           :zstd {:compressor nippy/zstd-compressor}
+                           :none {:compressor nil}}]
+    (testing (name envelope)
+      (let [dir (unzip-fixture)
+            [vk] (legacy-keys-of :blob)
+            v (pattern 50000)]
+        (try
+          (raw-edit! dir [[vk (nippy/freeze v opts)]] [])
+          (with-store [store dir]
+            (is (Arrays/equals v ^bytes (bget store :blob))))
+          (finally (delete-tree dir))))))
+  (testing "a string a 0.2.22 bassoc stored reads as its UTF-8 bytes"
+    (let [dir (unzip-fixture)
+          [vk] (legacy-keys-of :blob)]
+      (try
+        (raw-edit! dir [[vk (nippy/freeze "grüße")]] [])
+        (with-store [store dir]
+          (is (= "grüße" (str-of (bget store :blob)))))
+        (finally (delete-tree dir))))))
+
+;; ---------------------------------------------------------------------------
+;; The decoder against nippy
+
+(defn- decode-as [kind ^bytes ba]
+  (case kind
+    (:str :ustr) (legacy/decode-key ba)
+    :meta (legacy/decode-meta ba "k" nil)
+    (:bytes :nil) (legacy/decode-value ba "k" nil)))
 
 (def ^:private sample-values
+  ;; What fixtures/nippy_samples.clj froze into nippy-<version>.edn.
   {:short-key "0123e4567-e89b-12d3-a456-426614174000.ksv"
    :meta-key "0123e4567-e89b-12d3-a456-426614174000.ksv.meta"
    :empty-key ""
@@ -152,181 +412,160 @@
    :incompressible-bytes (noise 12000)
    :meta {:header (pattern 20) :meta (pattern 300)}})
 
-(defn- same? [a b]
-  (cond (bytes? a) (and (bytes? b) (Arrays/equals ^bytes a ^bytes b))
-        (map? a) (and (map? b) (= (set (keys a)) (set (keys b)))
-                      (every? #(same? (get a %) (get b %)) (keys a)))
-        :else (= a b)))
-
-(deftest thaws-what-every-shipped-nippy-froze
+(deftest the-decoder-reads-the-shipped-samples
   (doseq [version ["3.1.1" "3.3.0" "3.4.2"]
-          [k ba] (samples version)
-          :let [raw-key (.getBytes "test")
-                thawed (case k
-                         (:short-key :meta-key :empty-key :long-key) (legacy/thaw-key ba)
-                         :meta (legacy/thaw-meta ba raw-key)
-                         (legacy/thaw-value ba raw-key))]]
-    (is (same? (get sample-values k) thawed)
-        (str "nippy " version " " k))))
+          [k s] (edn/read-string (slurp (io/resource (str "konserve_rocksdb/fixtures/nippy-" version ".edn"))))
+          :let [ba (.decode (Base64/getDecoder) ^String s)
+                kind (case k
+                       (:short-key :meta-key :empty-key :long-key) :str
+                       :meta :meta
+                       :bytes)]]
+    (is (same? (get sample-values k) (decode-as kind ba)) (str "nippy " version " " k))
+    (when (= :str kind)
+      (is (Arrays/equals ba (legacy/key-bytes (if (= "3.3.0" version) :nippy-3-3 :released)
+                                              (get sample-values k)))
+          (str "the legacy key encoder: nippy " version " " k)))))
 
-(deftest released-key-bytes-are-what-releases-wrote
-  (doseq [version ["3.1.1" "3.4.2"]
-          :let [s (samples version)]
-          k [:short-key :meta-key :empty-key :long-key]]
-    (is (Arrays/equals ^bytes (get s k) (legacy/released-key-bytes (get sample-values k)))
-        (str "nippy " version " " k)))
-  (testing "nippy 3.3.0 wrote short strings differently, which is how its keys are told apart"
-    (let [s (samples "3.3.0")]
-      (is (not (Arrays/equals ^bytes (:short-key s)
-                              (legacy/released-key-bytes (:short-key sample-values))))))))
+(defn- oracle-value [[kind a b]]
+  (case kind
+    :str (apply str (map #(char (+ 97 (mod % 26))) (range a)))
+    :ustr (apply str (repeat a \é))
+    :bytes (pattern a)
+    :meta {:header (pattern a) :meta (pattern b)}
+    :nil nil))
 
-(defrecord SomeRecord [x])
+(def ^:private versions ["3.1.1" "3.3.0" "3.4.2" "3.10.0"])
 
-(deftest unreadable-entries-are-refused
-  (let [k (.getBytes "test")
-        refused? (fn [f ba]
-                   (try (f ba k) false
-                        (catch clojure.lang.ExceptionInfo e
-                          (= :konserve-rocksdb/unreadable-legacy-entry (:type (ex-data e))))))]
-    (is (refused? legacy/thaw-value (byte-array [78 80 89 0 81])) "unknown type id")
-    (is (refused? legacy/thaw-value (byte-array [78 80 89 2 3])) "encrypted")
-    (is (refused? legacy/thaw-value (byte-array [78 80 89 0 13 127 0 0 0])) "truncated")
-    (is (refused? legacy/thaw-value (byte-array [1 2 3 4])) "no nippy header")
-    (testing "a well-formed entry of a type konserve-rocksdb never froze"
-      (is (refused? legacy/thaw-value (nippy/freeze "a string")))
-      (is (refused? legacy/thaw-value (nippy/freeze {:header (byte-array 20) :meta (byte-array 1)})))
-      (is (refused? legacy/thaw-value (nippy/freeze (->SomeRecord 1))))
-      (is (refused? legacy/thaw-value (nippy/freeze (java.util.concurrent.atomic.AtomicLong. 1)))
-          "Serializable: the empty allowlist quarantines it, and the quarantine map is refused")
-      (is (refused? legacy/thaw-meta (nippy/freeze (byte-array 3))))
-      (is (refused? legacy/thaw-meta (nippy/freeze {:header (byte-array 20)})))
-      (is (refused? legacy/thaw-meta (nippy/freeze {:header (byte-array 20) :meta "m"})))
-      (is (refused? legacy/thaw-meta (nippy/freeze {:header (byte-array 20) :meta (byte-array 1) :x 1})))
-      (is (refused? (fn [ba _] (legacy/thaw-key ba)) (nippy/freeze :keyword))))
-    (testing "nil, a backup copy of an absent key, is accepted for values and metadata"
-      (is (nil? (legacy/thaw-value (nippy/freeze nil) k)))
-      (is (nil? (legacy/thaw-meta (nippy/freeze nil) k))))))
+(defn- oracle [version]
+  (with-open [r (io/reader (GZIPInputStream. (io/input-stream (io/resource (str "konserve_rocksdb/fixtures/nippy-oracle-" version ".edn.gz")))))]
+    (map (fn [[d env b64]] [d env (.decode (Base64/getDecoder) ^String b64)])
+         (:samples (edn/read (java.io.PushbackReader. r))))))
+
+(deftest the-decoder-reads-what-every-nippy-version-froze
+  (doseq [version versions
+          [[kind :as d] env ^bytes ba] (oracle version)]
+    (let [actual (decode-as kind ba)]
+      (is (same? (oracle-value d) actual) (str "nippy " version " " d " " env))
+      (is (same? (nippy/thaw ba) actual) (str "and nippy's own thaw agrees: " version " " d " " env))))
+  (testing "every envelope occurs"
+    (is (= #{0 8 20} (set (for [v versions [_ _ ^bytes ba] (oracle v)] (long (aget ba 3))))))))
+
+(deftest the-legacy-key-encoder-is-what-nippy-froze
+  (doseq [version versions
+          :let [enc (if (#{"3.1.1" "3.4.2"} version) :released :nippy-3-3)]
+          [[kind :as d] env ^bytes ba] (oracle version)
+          :when (and (#{:str :ustr} kind) (= :auto env))
+          :let [kb (legacy/key-bytes enc (oracle-value d))]]
+    (if (zero? (aget ba 3))
+      (is (Arrays/equals ba kb) (str "nippy " version " " d))
+      (is (nil? kb) (str "nippy " version " compressed " d ", which no key is")))))
+
+(defn- random-string [^Random rnd n]
+  (let [sb (StringBuilder.)]
+    (dotimes [_ n]
+      (case (.nextInt rnd 4)
+        0 (.append sb (char (+ 32 (.nextInt rnd 95))))
+        1 (.append sb (char (+ 0xa0 (.nextInt rnd 0x700))))
+        2 (.append sb (char (+ 0x3000 (.nextInt rnd 0x5000))))
+        3 (.appendCodePoint sb (+ 0x1f300 (.nextInt rnd 0x300)))))
+    (str sb)))
+
+(deftest generative-against-nippy-3-10
+  (let [rnd (Random. 20261202)
+        envelopes [nil {:compressor nil} {:compressor nippy/lz4-compressor}
+                   {:compressor nippy/zstd-compressor}]]
+    (dotimes [_ 400]
+      (let [n (case (.nextInt rnd 3) 0 (.nextInt rnd 300) 1 (.nextInt rnd 70000) 2 (.nextInt rnd 300000))
+            opts (nth envelopes (.nextInt rnd (count envelopes)))
+            freeze #(if opts (nippy/freeze % opts) (nippy/freeze %))]
+        (case (.nextInt rnd 3)
+          0 (let [s (random-string rnd (min n 20000))
+                  ba (freeze s)]
+              (is (= (nippy/thaw ba) (legacy/decode-key ba)) (str "string of " (count s))))
+          1 (let [v (if (.nextBoolean rnd) (noise n) (pattern n))
+                  ba (freeze v)]
+              (is (same? (nippy/thaw ba) (legacy/decode-value ba "k" nil)) (str "bytes of " n)))
+          2 (let [m {:header (noise 20) :meta (pattern n)}
+                  ba (freeze m)]
+              (is (same? (nippy/thaw ba) (legacy/decode-meta ba "k" nil)) (str "meta of " n))))))
+    (testing "keys: released and 3.3.0 encodings of random store keys"
+      (dotimes [_ 300]
+        (let [s (random-string rnd (.nextInt rnd 600))
+              ba (nippy/freeze s)]
+          (when (zero? (aget ba 3))
+            (is (Arrays/equals ba (legacy/key-bytes :nippy-3-3 s))
+                "nippy 3.10 freezes strings as 3.3.0 did")))))))
 
 ;; ---------------------------------------------------------------------------
-;; Which of two twins survives
+;; What the decoder refuses
 
-(defn- meta-bytes ^bytes [{:keys [^bytes header ^bytes meta]}]
-  (let [out (byte-array (+ (alength header) (alength meta)))]
-    (System/arraycopy header 0 out 0 (alength header))
-    (System/arraycopy meta 0 out (alength header) (alength meta))
-    out))
+(def ^:private supported-ids #{3 34 105 96 16 13 106 85 53 7 15 2 112 99})
 
-(defn- raw-put! [path kvs]
-  (with-open [opts (doto (Options.) (.setCreateIfMissing true))
-              db (RocksDB/open opts (str path))]
-    (doseq [[^bytes k ^bytes v] kvs]
-      (.put db k v))))
+(defn- refusal [f ^bytes ba]
+  (try (f ba) ::accepted
+       (catch clojure.lang.ExceptionInfo e
+         (if (= :konserve-rocksdb/unreadable-legacy-entry (:type (ex-data e)))
+           (ex-data e)
+           (throw e)))))
 
-(deftest a-nippy-3-3-0-key-fills-gaps-but-never-replaces-a-released-one
-  (let [s330 (samples "3.3.0")
-        s342 (samples "3.4.2")
-        long-key (:long-key sample-values)
-        dir (temp-dir)
-        path (str dir)]
-    (try
-      (raw-put! path [;; one store key in both encodings, short and 200 bytes
-                      ;; long, so the 3.3.0 entry sorts after the released one
-                      ;; once and before it once
-                      [(:short-key s330) (:medium-bytes s330)]
-                      [(:short-key s342) (:small-bytes s342)]
-                      [(:long-key s330) (:medium-bytes s330)]
-                      [(:long-key s342) (:small-bytes s342)]
-                      ;; and one only a 3.3.0 build wrote
-                      [(:meta-key s330) (:meta s330)]])
-      (let [rdb (clj-rocksdb/create-db path core/rocks-db-config)]
-        (try
-          (is (= 5 (core/migrate-legacy! rdb)))
-          (doseq [k [(:short-key sample-values) long-key]]
-            (is (Arrays/equals ^bytes (pattern 100) ^bytes (clj-rocksdb/get rdb k))
-                "the released encoding's entry is the one kept"))
-          (is (Arrays/equals (meta-bytes (:meta sample-values))
-                             ^bytes (clj-rocksdb/get rdb (:meta-key sample-values)))
-              "a key only nippy 3.3.0 wrote is recovered")
-          (finally (.close ^java.io.Closeable rdb))))
-      (is (= 3 (count (raw-keys path))))
-      (finally (delete-tree dir)))))
+(def ^:private decoders
+  {:key legacy/decode-key
+   :value #(legacy/decode-value % "k" nil)
+   :meta #(legacy/decode-meta % "k" nil)})
 
-(deftest a-legacy-entry-beside-a-current-one-wins
-  ;; Both encodings of one store key: what an older release leaves when it
-  ;; writes to a store this version has (partly) converted. The legacy entry
-  ;; is the later write, so it wins, in the batch that deletes it.
-  (let [dir (temp-dir)
-        path (str dir)
-        sk "0123e4567-e89b-12d3-a456-426614174000.ksv"
-        mk (str sk ".meta")
-        gone "1123e4567-e89b-12d3-a456-426614174000.ksv.backup"
-        current-only "2123e4567-e89b-12d3-a456-426614174000.ksv"
-        legacy-only "3123e4567-e89b-12d3-a456-426614174000.ksv"
-        old-meta {:header (byte-array 20 (byte 1)) :meta (pattern 7)}
-        new-meta {:header (byte-array 20 (byte 1)) :meta (pattern 9)}]
-    (try
-      (raw-put! path [;; current format, older
-                      [(utf8 sk) (pattern 10)]
-                      [(utf8 mk) (meta-bytes old-meta)]
-                      [(utf8 gone) (pattern 3)]
-                      [(utf8 current-only) (pattern 4)]
-                      ;; legacy, newer, keys in the encoding releases wrote
-                      ;; (nippy 3.10 itself freezes strings like 3.3.0 did)
-                      [(legacy/released-key-bytes sk) (nippy/freeze (pattern 11))]
-                      [(legacy/released-key-bytes mk) (nippy/freeze new-meta)]
-                      [(legacy/released-key-bytes gone) (nippy/freeze nil)]
-                      [(legacy/released-key-bytes legacy-only) (nippy/freeze (pattern 5))]])
-      (let [rdb (clj-rocksdb/create-db path core/rocks-db-config)]
-        (try
-          (is (= 4 (core/migrate-legacy! rdb)))
-          (is (Arrays/equals (pattern 11) ^bytes (clj-rocksdb/get rdb sk)) "the legacy value wins")
-          (is (Arrays/equals (meta-bytes new-meta) ^bytes (clj-rocksdb/get rdb mk))
-              "the legacy metadata wins")
-          (is (nil? (clj-rocksdb/get rdb gone))
-              "a legacy nil (a backup of an absent key) wins too: the key is absent")
-          (is (Arrays/equals (pattern 4) ^bytes (clj-rocksdb/get rdb current-only))
-              "a current entry with no legacy twin is untouched")
-          (is (Arrays/equals (pattern 5) ^bytes (clj-rocksdb/get rdb legacy-only)))
-          (finally (.close ^java.io.Closeable rdb))))
-      (is (= #{sk mk current-only legacy-only} (set (map str-of (raw-keys path)))))
-      (finally (delete-tree dir)))))
+(deftest every-other-type-id-is-refused-by-number
+  (doseq [id (range 256)
+          :when (not (supported-ids id))
+          [what f] decoders]
+    (is (= id (:type-id (refusal f (byte-array [78 80 89 0 id 0 0 0 1 65])))) (str what " id " id))))
 
-(deftest an-unexpected-legacy-entry-aborts-and-deletes-nothing
-  (doseq [[what bad-value] {"a non-allowlisted Serializable class"
-                            (nippy/freeze (java.util.concurrent.atomic.AtomicLong. 7))
-                            "a record" (nippy/freeze (->SomeRecord 1))
-                            "a string where bytes belong" (nippy/freeze "not bytes")}]
-    (testing what
-      (let [dir (temp-dir)
-            path (str dir)
-            ok "0123e4567-e89b-12d3-a456-426614174000.ksv"
-            bad "f123e4567-e89b-12d3-a456-426614174000.ksv"
-            current "e123e4567-e89b-12d3-a456-426614174000.ksv"]
-        (try
-          (raw-put! path [[(nippy/freeze ok) (nippy/freeze (pattern 5))]
-                          [(nippy/freeze bad) bad-value]
-                          [(utf8 current) (pattern 6)]])
-          (let [before (raw-entries path)
-                e (try (connect-rocksdb-store path) nil
-                       (catch Exception e e))]
-            (is (some? e) "the store does not open")
-            (is (= :konserve-rocksdb/unreadable-legacy-entry
-                   (some #(:type (ex-data %)) (take-while some? (iterate ex-cause e))))
-                "with the conversion's error")
-            (let [after (raw-entries path)]
-              (is (= (count before) (count after)))
-              (is (every? true? (map (fn [[k1 v1] [k2 v2]]
-                                       (and (Arrays/equals ^bytes k1 ^bytes k2)
-                                            (Arrays/equals ^bytes v1 ^bytes v2)))
-                                     before after))
-                  "every entry is as it was: the batch holding the bad entry was not written")))
-          (finally (delete-tree dir)))))))
+(deftest types-outside-their-place-are-refused
+  (doseq [[what f values] [[:key (:key decoders) [nil (byte-array 3) :kw {:header (byte-array 20) :meta (byte-array 1)}]]
+                           [:value (:value decoders) [:kw {:header (byte-array 20) :meta (byte-array 1)} 1 [1] #{1}]]
+                           [:meta (:meta decoders) [(byte-array 3) "m" :kw {:header (byte-array 20)}
+                                                    {:header (byte-array 20) :meta "m"}
+                                                    {:header (byte-array 20) :meta (byte-array 1) :x (byte-array 1)}
+                                                    {"header" (byte-array 20) "meta" (byte-array 1)}
+                                                    {:header (byte-array 20) :other (byte-array 1)}]]]
+          v values]
+    (is (map? (refusal f (nippy/freeze v))) (str what " " (pr-str v))))
+  (testing "classes are never reached: a record, a Serializable, a deftype-ish value"
+    (doseq [v [(->SomeRecord 1) (java.util.concurrent.atomic.AtomicLong. 1) (java.util.Date.) 'sym (java.util.UUID/randomUUID)]
+            [what f] decoders]
+      (is (map? (refusal f (nippy/freeze v))) (str what " " (class v))))))
+
+(deftest envelopes-and-lengths-are-checked
+  (let [f (:value decoders)]
+    (is (map? (refusal f (byte-array [1 2 3 4 5]))) "no nippy header")
+    (is (map? (refusal f (nippy/freeze (pattern 10) {:password [:salted "p"]}))) "encrypted")
+    (is (map? (refusal f (nippy/freeze (pattern 10000) {:compressor nippy/lzma2-compressor}))) "lzma2")
+    (is (map? (refusal f (nippy/freeze (pattern 10000) {:compressor nippy/snappy-compressor}))) "snappy")
+    (is (map? (refusal f (byte-array [78 80 89 0 13 127 0 0 0]))) "a length beyond the entry")
+    (is (map? (refusal f (byte-array [78 80 89 0 7 5 1 2]))) "truncated")
+    (is (map? (refusal f (byte-array [78 80 89 0 3 3]))) "trailing bytes")
+    (testing "declared decompressed sizes are bounded before allocating"
+      (is (= (bit-shift-left 1 30)
+             (:declared (refusal f (byte-array [78 80 89 8 64 0 0 0 1 2 3 4 5 6])))))
+      (let [;; a zstd frame header: magic, single segment with an 8-byte content size
+            frame (byte-array (concat [78 80 89 20 0x28 (unchecked-byte 0xb5) 0x2f (unchecked-byte 0xfd) (unchecked-byte 0xe0)]
+                                      [0 0 0 64 0 0 0 0] [1 0 0 0]))
+            r (refusal f frame)]
+        (is (map? r))
+        (is (= (bit-shift-left 1 30) (:declared r)))))))
+
+(deftest the-runtime-needs-no-nippy
+  (doseq [f ["konserve_rocksdb/legacy.clj" "konserve_rocksdb/core.clj"]
+          :let [ns-form (read-string (slurp (io/resource f)))]]
+    (is (not-any? #(str/includes? (pr-str %) "taoensso") (remove string? ns-form))
+        (str f " requires and imports nothing of nippy's")))
+  (let [deps (edn/read-string (slurp "deps.edn"))]
+    (is (not (contains? (:deps deps) 'com.taoensso/nippy)) "not a runtime dependency")
+    (is (contains? (get-in deps [:aliases :test :extra-deps]) 'com.taoensso/nippy) "a test one")))
 
 (deftest no-current-key-starts-with-the-legacy-prefix
-  (let [dir (temp-dir)
-        path (str dir)]
+  (let [dir (temp-dir)]
     (try
-      (let [rdb (clj-rocksdb/create-db path core/rocks-db-config)]
+      (let [rdb (clj-rocksdb/create-db (str dir) core/rocks-db-config)]
         (try
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"may not start with \"NPY\""
                                 (clj-rocksdb/put rdb "NPY.ksv" (byte-array 1))))
