@@ -246,9 +246,11 @@
 
 (def encodings
   "The two ways a legacy key can encode a store key, in order of preference:
-  `:released`, as every release froze strings (nippy 3.1.1, and 3.4.2 by
-  default), and `:nippy-3-3`, as nippy 3.3.0 did in unreleased builds from
-  late 2023 to late 2025. They differ for strings of 1 to 255 UTF-8 bytes."
+  `:released` (string id 105), as nippy 3.1, 3.2 and 3.4 to 3.8 froze
+  strings, which is what released jars declared; and `:nippy-3-3` (id 96),
+  as nippy 3.3.x and 3.9+ do: unreleased builds from late 2023 to late 2025,
+  and any application whose dependencies resolved such a nippy over the
+  declared one. They differ for strings of 1 to 255 UTF-8 bytes."
   [:released :nippy-3-3])
 
 (defn key-bytes

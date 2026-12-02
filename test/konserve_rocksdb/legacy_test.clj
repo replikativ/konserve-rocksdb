@@ -190,13 +190,16 @@
     (try
       (with-store [store dir]
         (is (true? @(:legacy? (:backing store))))
-        (let [{:keys [ported failed]} (core/port! store)]
+        (let [{:keys [ported failed orphans-deleted superseded]} (core/port! store)]
           (is (= (+ (count expected) (count expected-binary)) ported)
               "one per store key with entries")
+          (is (zero? orphans-deleted))
+          (is (zero? superseded))
           (is (empty? failed)))
         (is (false? @(:legacy? (:backing store))) "nothing left to probe for")
         (check-contents store)
-        (is (= {:ported 0 :failed []} (core/port! store)) "a second run has nothing to do"))
+        (is (= {:ported 0 :superseded 0 :orphans-deleted 0 :failed []} (core/port! store))
+            "a second run has nothing to do"))
       (is (zero? (legacy-count dir)) "the store is fully in the current format")
       (with-store [store dir]
         (is (false? @(:legacy? (:backing store))))
@@ -363,9 +366,10 @@
           (let [{:keys [failed]} (core/port! store)]
             (is (= [(key->store-key :m3)] (distinct (map :store-key failed))))
             (is (true? @(:legacy? (:backing store))) "still probing: it is still there")))
-        (testing "deleting the key removes it, after which it is an ordinary key"
-          ;; `k/assoc` over it would fail: konserve reads the old value first.
-          (k/dissoc store :m3 sync)
+        (testing "update-in needs the old value, so it fails"
+          (is (thrown? Exception (k/update-in store [:m3] (fn [_] :updated) sync))))
+        (testing "a plain assoc replaces it: konserve does not need the old value,
+                  and the backup copy of an undecodable value is skipped"
           (k/assoc store :m3 :fixed sync)
           (is (= :fixed (k/get store :m3 nil sync)))))
       (is (zero? (legacy-count dir)))
@@ -575,4 +579,95 @@
           (clj-rocksdb/put rdb "NPX" (byte-array 1))
           (is (= ["NPX"] (map first (clj-rocksdb/iterator rdb))))
           (finally (.close ^java.io.Closeable rdb))))
+      (finally (delete-tree dir)))))
+
+;; ---------------------------------------------------------------------------
+;; Orphans: a value without its .meta, or a .meta without its value
+
+(deftest orphan-legacy-entries-are-absent
+  ;; Releases up to 0.2.24 deleted only the value on `dissoc`, leaving the
+  ;; legacy .meta; a backup copy is a value with no .meta.
+  (let [dir (unzip-fixture)
+        [m1-value] (legacy-keys-of :m1)
+        backup (legacy/key-bytes :released (str (key->store-key :m2) ".backup"))]
+    (try
+      (raw-edit! dir [[backup (nippy/freeze (pattern 9))]] [m1-value])
+      (with-store [store dir]
+        (is (not (k/exists? store :m1 sync)))
+        (is (nil? (k/get store :m1 nil sync)))
+        (is (= {:m2 "two" :m3 {:three 3}} (k/multi-get store [:m1 :m2 :m3] sync))
+            "multi-get leaves the orphan out, as 0.2.26 did")
+        (is (not (contains? (set (map :key (k/keys store sync))) :m1)))
+        (is (not-any? #(str/includes? % ".backup") (layout/-keys (:backing store) sync))
+            "a stray backup value is not listed")
+        (let [r (core/port! store)]
+          (is (= 2 (:orphans-deleted r)) "the .meta orphan and the backup value")
+          (is (= (- (+ (count expected) (count expected-binary)) 1) (:ported r)))))
+      (is (zero? (legacy-count dir)))
+      (is (not-any? #(str/starts-with? (str-of %) (key->store-key :m1)) (raw-keys dir))
+          "the orphan was deleted, not rewritten as a current-format orphan")
+      (finally (delete-tree dir)))))
+
+(deftest an-incomplete-twin-is-never-chosen
+  (doseq [[complete partial] [[:released :nippy-3-3] [:nippy-3-3 :released]]]
+    (testing (str "complete " (name complete) ", newer " (name partial) " .meta only")
+      (let [dir (temp-dir)
+            sk (key->store-key :t)]
+        (try
+          (let [[old new] (current-entries dir :t ["old" "new"])]
+            (make-legacy! dir :t [[complete old] [partial new]])
+            (raw-edit! dir [] [(legacy/key-bytes partial sk)]))
+          (with-store [store dir]
+            (is (= "old" (k/get store :t nil sync)) "the complete pair, though older")
+            (is (= {:t "old"} (k/multi-get store [:t] sync)))
+            (is (= [:t] (mapv :key (k/keys store sync))))
+            (k/dissoc store :t sync)
+            (is (nil? (k/get store :t nil sync)) "and nothing resurrects after a delete"))
+          (is (zero? (legacy-count dir)))
+          (finally (delete-tree dir)))))))
+
+;; ---------------------------------------------------------------------------
+;; :in-place? false moves a whole blob
+
+(deftest a-rename-mode-write-over-a-legacy-key
+  (let [dir (unzip-fixture)
+        sk (key->store-key :m2)]
+    (try
+      (let [store (connect-rocksdb-store (str dir) :config {:in-place? false})]
+        (try
+          (k/assoc store :m2 "moved" sync)
+          (is (= "moved" (k/get store :m2 nil sync)))
+          (is (contains? (set (map :key (k/keys store sync))) :m2))
+          (finally (release-rocksdb store))))
+      (let [names (set (map str-of (remove legacy/legacy-bytes? (raw-keys dir))))]
+        (is (= #{sk (str sk ".meta")} names)
+            "value and .meta under the key, no staging entry left"))
+      (is (not-any? (set (map legacy/hex (legacy-keys-of :m2))) (map legacy/hex (raw-keys dir))))
+      (finally (delete-tree dir)))))
+
+;; ---------------------------------------------------------------------------
+;; A fenced write racing port!
+
+(deftest port-does-not-fail-a-fenced-write-in-flight
+  (let [dir (temp-dir)]
+    (try
+      (let [[e] (current-entries dir :c [1])]
+        (make-legacy! dir :c [[:released e]]))
+      (with-store [store dir]
+        (let [backing (:backing store)
+              sk (key->store-key :c)
+              env (assoc sync :expected-revision 1)
+              reader (layout/-create-blob backing sk sync)
+              header (layout/-read-header reader env)
+              meta (layout/-read-meta reader 0 sync)]
+          ;; port! rewrites the very write that was read, in the new format.
+          (is (= 1 (:ported (core/port! store))))
+          (let [writer (layout/-create-blob backing sk sync)]
+            (layout/-write-header writer header sync)
+            (layout/-write-meta writer meta sync)
+            (layout/-write-value writer (byte-array [1 2 3]) 0 sync)
+            (layout/-sync writer env))
+          (is (Arrays/equals (byte-array [1 2 3])
+                             ^bytes (.get ^RocksDB (:db @(:db backing)) (utf8 sk)))
+              "the fenced write went through")))
       (finally (delete-tree dir)))))
