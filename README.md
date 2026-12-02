@@ -1,6 +1,6 @@
 # konserve-rocksdb
 
-A [RocksDB](https://rocksdb.org/) backend for [konserve](https://github.com/replikativ/konserve), using [clj-rocksdb](https://github.com/kotyo/clj-rocksdb).
+A [RocksDB](https://rocksdb.org/) backend for [konserve](https://github.com/replikativ/konserve), using [clj-rocksdb](https://github.com/replikativ/clj-rocksdb).
 
 ## Usage
 
@@ -44,6 +44,22 @@ This backend supports multi-key operations (`multi-assoc`, `multi-get`, `multi-d
 ### Storage Format
 
 Data is stored in two keys per entry (`key` for value, `key.meta` for header/metadata). This enables efficient metadata-only reads for garbage collection while using `multiGetAsList` to fetch both in a single call for full reads.
+
+RocksDB keys and values are encoded with [boring](https://github.com/replikativ/boring)
+(CBOR, `:archival` profile), which konserve already depends on.
+
+### Upgrading from 0.2.26 or earlier
+
+Releases up to 0.2.26 encoded keys and values with nippy. Opening such a store
+converts it to boring, in atomic batches; an interrupted conversion resumes on
+the next open, and a store with nothing to convert costs one seek. Every key
+and value is kept. The conversion is one-way: **older releases cannot read a
+converted store** (they cannot find its keys), so upgrade every process that
+opens a store before writing to it with the new release.
+
+This also recovers keys written by releases on nippy 3.1.1 (before late 2023):
+nippy 3.3 changed how short strings are encoded, and later releases could no
+longer find those keys.
 
 ## License
 

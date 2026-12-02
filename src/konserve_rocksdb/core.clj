@@ -10,7 +10,9 @@
             [konserve.store :as store]
             [superv.async :refer [go-try-]]
             [clj-rocksdb :as rocksdb]
-            [taoensso.nippy :as nippy]
+            [boring.core :as boring]
+            [konserve-rocksdb.legacy :as legacy]
+            [replikativ.logging :as log]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:import (java.io ByteArrayInputStream Closeable)
@@ -19,11 +21,23 @@
 
 (set! *warn-on-reflection* 1)
 
+;; Keys and values are boring (CBOR), :archival profile: no string references,
+;; map keys sorted, so equal values encode to equal bytes. `compare-and-put!`
+;; relies on that: it re-encodes the metadata it read and compares bytes.
+;;
+;; Up to 0.2.26 both were nippy. A store written then is converted when it is
+;; opened, see `migrate-legacy!`.
+(defn- encode ^bytes [x]
+  (boring/encode x {:profile :archival}))
+
+(defn- decode [^bytes ba]
+  (boring/decode ba))
+
 (def rocks-db-config
-  {:key-encoder nippy/freeze
-   :key-decoder nippy/thaw
-   :val-encoder nippy/freeze
-   :val-decoder nippy/thaw
+  {:key-encoder encode
+   :key-decoder decode
+   :val-encoder encode
+   :val-decoder decode
    ;; Opens an OptimisticTransactionDB, which is what `compare-and-put!` needs to
    ;; fence a write. It costs nothing otherwise — an OptimisticTransactionDB IS a
    ;; RocksDB, so every other operation is unchanged.
@@ -161,6 +175,108 @@
                 (go-try-
                  (swap! data assoc :value blob)))))
 
+;; ---------------------------------------------------------------------------
+;; Stores written before boring
+;;
+;; 0.2.26 and earlier froze every key and value with nippy. A key is looked up
+;; by its encoded bytes, so a store has to be in one encoding throughout; it
+;; is converted, once, when it is opened. Every nippy-encoded key starts with
+;; "NPY" and no boring-encoded one can, so the legacy keys are one contiguous
+;; range of RocksDB's key order, and whether any remain is one seek.
+;;
+;; Each batch puts the converted entries and deletes the legacy ones in one
+;; atomic write, so an interrupted migration leaves every entry in exactly one
+;; encoding and the next open resumes where it stopped. A legacy entry that
+;; cannot be read stops the migration with an error, its batch unwritten.
+;;
+;; When a legacy key and its converted twin both exist, the legacy one is
+;; newer: migration never leaves both, so it was written afterwards, by an
+;; older konserve-rocksdb opened on the converted store. It replaces the
+;; converted one. The exception is a key in the encoding nippy 3.1.1 wrote
+;; (konserve-rocksdb up to late 2023, before its keys silently changed bytes
+;; under nippy 3.3): the current-encoding twin is the newer one, and it wins.
+
+(def ^:private ^:const migration-batch-size 1000)
+
+(defn- legacy-batch
+  "Up to `migration-batch-size` [key value] pairs of legacy entries, in key
+  order, after `cursor` (a raw key) or from the first."
+  [^RocksDB raw ^bytes cursor]
+  (let [prefix (legacy/legacy-prefix)]
+    (with-open [^RocksIterator it (.newIterator raw)]
+      (if cursor
+        (do (.seek it cursor)
+            (when (and (.isValid it) (Arrays/equals cursor (.key it)))
+              (.next it)))
+        (.seek it prefix))
+      (loop [acc []]
+        (let [valid? (.isValid it)]
+          (when-not valid? (.status it))
+          (if (and valid?
+                   (< (count acc) migration-batch-size)
+                   (legacy/legacy-bytes? (.key it)))
+            (let [entry [(.key it) (.value it)]]
+              (.next it)
+              (recur (conj acc entry)))
+            acc))))))
+
+(defn- migrate-batch!
+  "Convert `entries` in one atomic write.
+
+  An obsolete-encoding entry is skipped when its converted key exists, in the
+  database or earlier in this batch. Earlier batches are enough to look at:
+  nippy's header and type id lead the key bytes, and the current short-string
+  id (96) sorts before the obsolete one (105), so a current twin is always
+  converted first. (A 3.1.1 key of 128-255 bytes sorts first instead; its
+  current twin then simply replaces it.)"
+  [^RocksDB raw entries]
+  (with-open [wb (WriteBatch.)
+              wo (WriteOptions.)]
+    (let [written (java.util.HashSet.)]
+    (doseq [[^bytes k ^bytes v] entries]
+      (let [store-key (legacy/thaw k)
+            _ (when-not (string? store-key)
+                (throw (ex-info "konserve-rocksdb: a legacy key is not a string"
+                                {:type :konserve-rocksdb/unreadable-legacy-entry
+                                 :key store-key})))
+            new-key (encode store-key)
+            obsolete? (not (Arrays/equals k (legacy/current-key-bytes store-key)))
+            superseded? (and obsolete?
+                             (or (.contains written store-key)
+                                 (some? (.get raw new-key))))]
+        (when-not superseded?
+          (.put wb new-key (encode (legacy/thaw v)))
+          (.add written store-key))
+        (.delete wb k)))
+      (.write raw wo wb))))
+
+(defn migrate-legacy!
+  "Convert every nippy-encoded entry of the open database `rdb` to boring.
+  Returns the number of legacy entries converted (0 for a store that has
+  none, after one seek)."
+  [rdb]
+  (let [^RocksDB raw (:db rdb)]
+    (loop [cursor nil n 0]
+      (let [entries (legacy-batch raw cursor)]
+        (if (empty? entries)
+          (do (when (pos? n)
+                (log/info :konserve-rocksdb/migrated-legacy-entries {:entries n}))
+              n)
+          (do (when (zero? n)
+                (log/info :konserve-rocksdb/migrating-legacy-entries
+                          {:msg "Converting a store written by konserve-rocksdb 0.2.26 or earlier from nippy to boring. Older releases cannot read it afterwards."}))
+              (migrate-batch! raw entries)
+              (recur (first (peek entries)) (+ n (count entries)))))))))
+
+(defn- open-db [path]
+  (let [rdb (rocksdb/create-db path rocks-db-config)]
+    (try
+      (migrate-legacy! rdb)
+      rdb
+      (catch Throwable t
+        (.close ^Closeable rdb)
+        (throw t)))))
+
 ;; A RocksDB database always has a CURRENT file. The directory alone says
 ;; nothing: it can be empty, or hold something else.
 (defn- database-exists? [path]
@@ -248,7 +364,7 @@
   (-create-store [_ env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (some-> (io/file path) .getAbsoluteFile .getParentFile .mkdirs)
-                         (reset! db (rocksdb/create-db path rocks-db-config)))))
+                         (reset! db (open-db path)))))
   ;; `connect-default-store` asks the BACKING whether the store exists, then
   ;; opens it (`-open-store`) or creates it (`-create-store`). The
   ;; `store/-store-exists?` multimethod below asks for a config, before there
@@ -283,7 +399,7 @@
   PBackingOpen
   (-open-store [_ env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (reset! db (rocksdb/create-db path rocks-db-config)))))
+                (go-try- (reset! db (open-db path)))))
 
   PMultiWriteBackingStore
   (-multi-write-blobs [_ store-key-values env]
