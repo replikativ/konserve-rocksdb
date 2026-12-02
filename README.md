@@ -69,6 +69,10 @@ opens and works as it is, with nothing converted up front:
 - **Reads** look up a key in the current format first and, only if it is not
   there, under its legacy keys. A store with no legacy entries left is noticed
   when it opens (one seek), and never probes for them.
+- **A key exists** only when it has both a value and a `.meta` entry from the
+  same write. Orphans (the legacy `.meta` that `dissoc` in releases up to
+  0.2.24 left behind, or a stray backup value) are absent to reads, `exists?`,
+  `multi-get` and listing, as they were in 0.2.26.
 - **Writes** always use the current format. The same atomic write deletes the
   key's legacy entries (value and `.meta`, in every legacy encoding), so each
   key moves to the new format the first time it is written. Deletes remove
@@ -77,8 +81,9 @@ opens and works as it is, with nothing converted up front:
 - **Listing and paging** (`k/keys`, `konserve.gc/sweep!`) name legacy keys by
   their store key, each once.
 - **`konserve-rocksdb.core/port!`** optionally rewrites every remaining legacy
-  entry now, one transaction per key, while the store is in use. Nobody has to
-  run it.
+  entry now, one transaction per key, while the store is in use, deletes
+  orphans, and compacts the old key range. Nobody has to run it. A
+  conditional write in flight while it runs is not disturbed.
 
 Legacy entries are read by a small decoder in `konserve-rocksdb.legacy`, not by
 nippy: it understands exactly what konserve-rocksdb ever stored (strings,
@@ -86,22 +91,30 @@ keywords, byte arrays, nil and the `{:header :meta}` map, in nippy's
 uncompressed, LZ4 and zstd envelopes) and refuses any other type by its id,
 so reading a store never looks up or instantiates a class. Every length is
 checked against the entry before anything is allocated. An entry it cannot
-read fails reads of that key only, with
-`:konserve-rocksdb/unreadable-legacy-entry`; deleting the key (`k/dissoc`)
-clears it. nippy is not a dependency.
+read fails reads of that key, with `:konserve-rocksdb/unreadable-legacy-entry`
+(and so a `multi-get` that includes the key). A plain `k/assoc` or `k/dissoc`
+replaces it; `update-in` and conditional writes, which need the old value or
+metadata, fail on it. nippy is not a dependency.
 
 Two details:
 
-- Unreleased builds from late 2023 to late 2025 (nippy 3.3.0) encoded short
-  keys differently, so released versions could not find those keys. They are
-  found now; if a key exists in both encodings, the one written last (by its
-  metadata's `:last-write`) is read.
+- Released jars declared nippy versions that freeze short strings with type
+  id 105. nippy 3.3.x and 3.9 or newer use id 96 instead (and 99 for small
+  maps); unreleased builds from late 2023 to late 2025 ran 3.3.0, and an
+  application whose dependencies resolved nippy 3.9+ over the declared one
+  wrote id 96 with a released jar. Releases could only find keys in the
+  encoding their running nippy wrote. Both are found now; if a key has a
+  complete pair in both, the one written last (by its metadata's
+  `:last-write`) is read.
 - A string stored with `bassoc` by 0.2.22 or earlier reads back as its UTF-8
   bytes, which is what `bassoc` of a string stores today.
 
-**Downgrading:** a release before this one cannot see keys this release has
-written, since it looks them up in the old format. Keys this release never
-wrote stay readable by older releases until they are written or `port!` runs.
+**Downgrading does not work.** Older releases decode every RocksDB key with
+nippy when they list keys, and nippy throws on a key in the new format. So
+after the first write by this release, `k/keys` and `konserve.gc/sweep!` FAIL
+under an older release, and that release cannot find the rewritten keys
+either. Upgrade every process that opens a store before writing to it with
+this release.
 
 ## License
 
