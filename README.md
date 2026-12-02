@@ -61,36 +61,47 @@ bytewise. Store keys are konserve's (lowercase hex UUIDs with suffixes), so
 none starts with `NPY`; the backend refuses such a key, since that prefix marks
 the legacy entries below.
 
-### Upgrading from 0.2.26 or earlier
+### Stores written by 0.2.26 or earlier: read old, write new
 
-Releases up to 0.2.26 passed every key and value through nippy. Opening such a
-store converts it to the format above, before the store is returned:
+Releases up to 0.2.26 passed every key and value through nippy. Such a store
+opens and works as it is, with nothing converted up front:
 
-- Legacy keys all start with nippy's `NPY` header, so they are one contiguous
-  range; a store with nothing to convert costs one seek.
-- Entries are converted in batches of 1000. Each batch is one atomic RocksDB
-  write that puts the converted entries and deletes the legacy ones, so a crash
-  leaves every entry either converted or untouched, and the next open resumes.
-- The legacy bytes are read with nippy 3.10.0 and an empty Java-serialization
-  allowlist, and every result must be what konserve-rocksdb wrote: a key a
-  string, a value a byte array, a `.meta` entry a map of `:header` and `:meta`
-  byte arrays. A nil (a backup copy of a key that did not exist) reads as
-  absent and converts to no entry. Anything else stops the conversion with an
-  error and the store does not open; the batch holding that entry is not
-  written, so nothing in it is deleted.
-- If a key exists in both formats, the legacy entry wins. It is the later
-  write: the conversion deletes each legacy key in the same write that creates
-  its converted entry, so a legacy entry next to a converted one was written by
-  an older release after the conversion had started.
-- Keys written by unreleased builds from late 2023 to late 2025 (nippy 3.3.0
-  encoded short strings differently, so released versions could not find them)
-  are recovered too, where the store has no entry for the same key in the
-  released encoding.
+- **Reads** look up a key in the current format first and, only if it is not
+  there, under its legacy keys. A store with no legacy entries left is noticed
+  when it opens (one seek), and never probes for them.
+- **Writes** always use the current format. The same atomic write deletes the
+  key's legacy entries (value and `.meta`, in every legacy encoding), so each
+  key moves to the new format the first time it is written. Deletes remove
+  both formats. Conditional writes compare against the bytes actually read,
+  in whichever format, and replace them in one transaction.
+- **Listing and paging** (`k/keys`, `konserve.gc/sweep!`) name legacy keys by
+  their store key, each once.
+- **`konserve-rocksdb.core/port!`** optionally rewrites every remaining legacy
+  entry now, one transaction per key, while the store is in use. Nobody has to
+  run it.
 
-**The conversion is one-way.** Older releases cannot read a converted store
-(they cannot find its keys), so upgrade every process that opens a store before
-opening it with this release. nippy stays a dependency only for this
-conversion.
+Legacy entries are read by a small decoder in `konserve-rocksdb.legacy`, not by
+nippy: it understands exactly what konserve-rocksdb ever stored (strings,
+keywords, byte arrays, nil and the `{:header :meta}` map, in nippy's
+uncompressed, LZ4 and zstd envelopes) and refuses any other type by its id,
+so reading a store never looks up or instantiates a class. Every length is
+checked against the entry before anything is allocated. An entry it cannot
+read fails reads of that key only, with
+`:konserve-rocksdb/unreadable-legacy-entry`; deleting the key (`k/dissoc`)
+clears it. nippy is not a dependency.
+
+Two details:
+
+- Unreleased builds from late 2023 to late 2025 (nippy 3.3.0) encoded short
+  keys differently, so released versions could not find those keys. They are
+  found now; if a key exists in both encodings, the one written last (by its
+  metadata's `:last-write`) is read.
+- A string stored with `bassoc` by 0.2.22 or earlier reads back as its UTF-8
+  bytes, which is what `bassoc` of a string stores today.
+
+**Downgrading:** a release before this one cannot see keys this release has
+written, since it looks them up in the old format. Keys this release never
+wrote stay readable by older releases until they are written or `port!` runs.
 
 ## License
 

@@ -149,7 +149,10 @@
           (is (seq before))
           (is (every? (comp legacy/legacy-bytes? first) before)))
         (with-store [store dir]
-          (check-contents store))
+          (check-contents store)
+          (is (= {:m1 1 :m2 "two" :small {:a 2 :b "two"}}
+                 (k/multi-get store [:m1 :m2 :small :missing] sync))
+              "multi-get finds legacy keys too"))
         (is (same-entries? before (raw-entries dir))
             "reading changed nothing on disk"))
       (testing "a write converts exactly that key"
