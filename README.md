@@ -87,7 +87,11 @@ opens and works as it is, with nothing converted up front:
   and they are only the pre-write copy an old write that crashed may have
   left. A conditional write in flight while it runs still succeeds: a key
   rewritten with the same bytes passes its fence, and a commit that loses its
-  conflict history to a flush is retried.
+  conflict history to a flush is retried. Reads, writes and deletes run
+  safely alongside it. A key listing taken while it runs may miss keys or
+  repeat them, since keys move between the old and the new key range;
+  konserve's GC is unaffected (an unseen key is not swept, and deleting twice
+  is harmless).
 
 Legacy entries are read by a small decoder in `konserve-rocksdb.legacy`, not by
 nippy: it understands exactly what konserve-rocksdb ever stored (strings,

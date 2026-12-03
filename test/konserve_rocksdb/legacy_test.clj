@@ -687,3 +687,42 @@
         (is (= "two" (k/get store :m2 nil sync)) "the complete pair is what reads see")
         (is (= 1 (count (filter #{:m2} (map :key (k/keys store sync)))))))
       (finally (delete-tree dir)))))
+
+;; ---------------------------------------------------------------------------
+;; port! interleaved with reads: it takes no per-key lock
+
+(defn- with-port-inside
+  "Run `f` with a fresh 0.2.26 store whose private fn `v` runs `port!` once,
+   on its first call matching `when?`, before doing its work."
+  [v when? f]
+  (let [dir (unzip-fixture)]
+    (try
+      (with-store [store dir]
+        (let [orig @v
+              fired (atom false)]
+          (with-redefs-fn {v (fn [& args]
+                               (when (and (apply when? args) (compare-and-set! fired false true))
+                                 (core/port! store))
+                               (apply orig args))}
+            #(f store))
+          (is @fired "port! ran in between")))
+      (finally (delete-tree dir)))))
+
+(def ^:private legacy-source? (fn [_ _ r] (contains? #{:released :nippy-3-3} (:source r))))
+(def ^:private any-call (constantly true))
+
+(deftest reads-interleaved-with-port-see-the-moved-pair
+  (testing "port! between the metadata read and the value read"
+    (with-port-inside #'core/read-value-from legacy-source?
+      #(is (= {:a 2 :b "two"} (k/get % :small nil sync))))
+    (with-port-inside #'core/read-value-from legacy-source?
+      #(is (Arrays/equals ^bytes (:blob expected-binary) ^bytes (bget % :blob))))
+    (with-port-inside #'core/read-value-from legacy-source?
+      #(is (= {:m1 1 :m2 "two"} (k/multi-get % [:m1 :m2] sync)))))
+  (testing "port! between the miss in the current format and the look at the legacy one"
+    (with-port-inside #'core/legacy-pairs any-call
+      #(is (k/exists? % :m3 sync)))
+    (with-port-inside #'core/legacy-pairs any-call
+      #(is (= {:three 3} (k/get % :m3 nil sync))))
+    (with-port-inside #'core/legacy-pairs any-call
+      #(is (= {:m3 {:three 3}} (k/multi-get % [:m3] sync))))))

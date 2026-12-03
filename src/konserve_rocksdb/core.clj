@@ -315,9 +315,17 @@
           (legacy/key-variants sk))
     []))
 
+;; `port!` is the one writer that does not take konserve's per-key lock, so
+;; a read can interleave with it. It only ever moves a complete legacy pair
+;; to the current format with the same bytes, in one transaction, so every
+;; look below that misses in the legacy format looks in the current one
+;; again: the key may have moved in between, never back.
+
 (defn- blob-exists? [backing ^String sk]
   (or (raw-complete? backing sk)
-      (boolean (seq (legacy-pairs backing sk)))))
+      (and (legacy-on? backing)
+           (or (boolean (seq (legacy-pairs backing sk)))
+               (raw-complete? backing sk)))))
 
 (defn- last-write
   "`:last-write` of a candidate's metadata, if konserve's decoding of it here
@@ -346,10 +354,13 @@
   metadata."
   [backing ^String sk]
   (let [mk (str sk ".meta")
-        candidates (mapv (fn [enc]
-                           (let [lk (legacy/key-bytes enc mk)
-                                 ba (raw-get backing lk)]
-                             (assoc (legacy/decode-meta ba sk lk) :source enc :fence [lk ba])))
+        ;; An entry gone since `legacy-pairs` saw it was moved by `port!`;
+        ;; it is left out here, and found in the current format by the caller.
+        candidates (into []
+                         (keep (fn [enc]
+                                 (let [lk (legacy/key-bytes enc mk)]
+                                   (when-some [ba (raw-get backing lk)]
+                                     (assoc (legacy/decode-meta ba sk lk) :source enc :fence [lk ba])))))
                          (legacy-pairs backing sk))]
     (case (count candidates)
       0 nil
@@ -361,28 +372,50 @@
   complete pair, else {:source :raw or a legacy encoding, :header, :meta,
   :fence [rocksdb-key bytes-read]}."
   [backing ^String sk]
-  (let [rk (encode-key (str sk ".meta"))
-        entry (raw-get backing rk)]
-    (if (and entry (present? backing (encode-key sk)))
-      (assoc (split-meta-entry entry) :source :raw :fence [rk entry])
-      (when (legacy-on? backing)
-        (resolve-legacy backing sk)))))
+  (let [resolve-raw (fn []
+                      (let [rk (encode-key (str sk ".meta"))
+                            entry (raw-get backing rk)]
+                        (when (and entry (present? backing (encode-key sk)))
+                          (assoc (split-meta-entry entry) :source :raw :fence [rk entry]))))]
+    (or (resolve-raw)
+        (when (legacy-on? backing)
+          (or (resolve-legacy backing sk)
+              ;; `port!` may have moved it between the two looks.
+              (resolve-raw))))))
 
 (defn- read-value-from
-  "Store key `sk`'s value from `source`, as `resolve-meta` named it, so value
-  and metadata come from the same write."
-  ^bytes [backing ^String sk source]
+  "Store key `sk`'s value from where `r` (a `resolve-meta` result) found its
+  metadata, so value and metadata come from the same write.
+
+  The value is read after the metadata, so `port!` can move a legacy pair in
+  between. Then the legacy value is gone, and the current pair holds the same
+  write: `port!` copies the bytes as they are, and nothing else writes the
+  key while konserve's per-key lock is held for this read. That is checked
+  (header and meta equal to what was read), and the current value returned,
+  instead of a nil value for a key that exists."
+  ^bytes [backing ^String sk {:keys [source header meta]}]
   (case source
     nil nil
     :raw (raw-get backing (encode-key sk))
     (let [lk (legacy/key-bytes source sk)]
-      (some-> (raw-get backing lk) (legacy/decode-value sk lk)))))
+      (if-some [ba (raw-get backing lk)]
+        (legacy/decode-value ba sk lk)
+        (let [now (resolve-meta backing sk)]
+          (cond
+            (nil? now) nil
+            (and (= :raw (:source now))
+                 (Arrays/equals ^bytes header ^bytes (:header now))
+                 (Arrays/equals ^bytes meta ^bytes (:meta now)))
+            (raw-get backing (encode-key sk))
+            :else
+            (throw (ex-info (str "konserve-rocksdb: " (pr-str sk) " changed while it was read")
+                            {:type :konserve-rocksdb/changed-while-read :store-key sk}))))))))
 
 (defn- current-pair
   "Store key `sk`'s metadata (as `resolve-meta`) with its `:value`, or nil."
   [backing ^String sk]
   (when-let [m (resolve-meta backing sk)]
-    (assoc m :value (read-value-from backing sk (:source m)))))
+    (assoc m :value (read-value-from backing sk m))))
 
 (defn- copy-value
   "Store key `sk`'s value for a backup copy: the current one when the key
@@ -393,6 +426,8 @@
     (if (and v (present? backing (encode-key (str sk ".meta"))))
       v
       (when (legacy-on? backing)
+        ;; `current-pair` looks in the current format again after the
+        ;; legacy one, so a key `port!` moves meanwhile is still found.
         (:value (current-pair backing sk))))))
 
 ;; ---------------------------------------------------------------------------
@@ -423,10 +458,11 @@
 
 (defn- blob-value [backing key data]
   (or (:value @data)
-      (let [source (if (contains? @data :source)
-                     (:source @data)
-                     (:source (load-meta! backing key data {}) ::none))
-            value (read-value-from backing key (when-not (= ::none source) source))]
+      (let [_ (when-not (contains? @data :source) (load-meta! backing key data {}))
+            {:keys [source header meta]} @data
+            value (read-value-from backing key
+                                   {:source (when-not (= ::none source) source)
+                                    :header header :meta meta})]
         (swap! data assoc :value value)
         value)))
 
@@ -664,7 +700,7 @@
               raw-meta (raw-get backing rk-meta)
               pair (when-not (and raw-val raw-meta)
                      (when-let [m (resolve-legacy backing sk)]
-                       (assoc m :value (read-value-from backing sk (:source m)))))
+                       (assoc m :value (read-value-from backing sk m))))
               outcome (cond (and raw-val raw-meta) :superseded
                             (and pair (:value pair)) :ported
                             :else :orphan)
@@ -901,7 +937,11 @@
                                                       (atom (assoc (split-meta-entry entry)
                                                                    :value value :source :raw))))
 
-                                   (seq (legacy-pairs this store-key))
+                                   ;; Looking at the current format again: `port!` may
+                                   ;; have moved the key since the multi-get.
+                                   (and (legacy-on? this)
+                                        (or (seq (legacy-pairs this store-key))
+                                            (raw-complete? this store-key)))
                                    (assoc acc store-key (RocksDBKV. this store-key (atom {})))
 
                                    :else acc)))
@@ -961,7 +1001,16 @@
     left as they are.
   Afterwards the legacy key range is compacted, so the tombstones do not slow
   later opens and listings, and once nothing legacy is left the store stops
-  probing for it."
+  probing for it.
+
+  Concurrency: it does not take konserve's per-key locks, and needs none.
+  Writes, deletes and fenced writes of a key it is moving either win its
+  fenced transaction or see the key already moved (see `-sync`); reads that
+  interleave with it find the moved pair, which holds the same bytes. A key
+  LISTING taken while it runs can miss a key or name one twice, since keys
+  move from the legacy range to the current one in between pages. konserve's
+  GC is unaffected: a key it does not see is not swept, and deleting a key
+  twice is harmless."
   [store]
   (-port! (or (:backing store) store)))
 
