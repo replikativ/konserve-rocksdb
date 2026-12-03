@@ -351,21 +351,25 @@
   "Of `sk`'s complete legacy pairs, the one to read: {:source encoding,
   :header, :meta, :fence [rocksdb-key bytes-read]}, or nil. Incomplete twins
   are orphans and never chosen, so a value always comes with its own
-  metadata."
+  metadata. ::moved when an entry `legacy-pairs` saw is gone by the time it
+  is read: `port!` moved the key, and choosing among the twins that are left
+  could pick another write than the one it moved."
   [backing ^String sk]
   (let [mk (str sk ".meta")
-        ;; An entry gone since `legacy-pairs` saw it was moved by `port!`;
-        ;; it is left out here, and found in the current format by the caller.
+        pairs (legacy-pairs backing sk)
         candidates (into []
                          (keep (fn [enc]
                                  (let [lk (legacy/key-bytes enc mk)]
                                    (when-some [ba (raw-get backing lk)]
                                      (assoc (legacy/decode-meta ba sk lk) :source enc :fence [lk ba])))))
-                         (legacy-pairs backing sk))]
-    (case (count candidates)
-      0 nil
-      1 (first candidates)
-      (newest backing sk candidates))))
+                         pairs)]
+    (cond
+      (< (count candidates) (count pairs)) ::moved
+      (empty? candidates) nil
+      (= 1 (count candidates)) (first candidates)
+      :else (newest backing sk candidates))))
+
+(def ^:private ^:const resolve-attempts 8)
 
 (defn- resolve-meta
   "Where store key `sk`'s metadata is and what it holds: nil when it has no
@@ -377,22 +381,30 @@
                             entry (raw-get backing rk)]
                         (when (and entry (present? backing (encode-key sk)))
                           (assoc (split-meta-entry entry) :source :raw :fence [rk entry]))))]
-    (or (resolve-raw)
-        (when (legacy-on? backing)
-          (or (resolve-legacy backing sk)
-              ;; `port!` may have moved it between the two looks.
-              (resolve-raw))))))
+    (loop [attempt 1]
+      (let [r (or (resolve-raw)
+                  (when (legacy-on? backing)
+                    (or (resolve-legacy backing sk)
+                        ;; `port!` may have moved it between the two looks.
+                        (resolve-raw))))]
+        (if (and (= ::moved r) (< attempt resolve-attempts))
+          (recur (inc attempt))
+          (when-not (= ::moved r) r))))))
 
 (defn- read-value-from
   "Store key `sk`'s value from where `r` (a `resolve-meta` result) found its
   metadata, so value and metadata come from the same write.
 
   The value is read after the metadata, so `port!` can move a legacy pair in
-  between. Then the legacy value is gone, and the current pair holds the same
-  write: `port!` copies the bytes as they are, and nothing else writes the
-  key while konserve's per-key lock is held for this read. That is checked
-  (header and meta equal to what was read), and the current value returned,
-  instead of a nil value for a key that exists."
+  between; then the legacy value is gone. `port!` copies the bytes as they
+  are, so if the current pair holds the header and meta that were read, it
+  is the same write and its value is returned. The current value and `.meta`
+  are read in one multi-get, so they come from one point in time: konserve's
+  per-key lock keeps single-key writes out during this read, but not
+  `multi-assoc`/`multi-dissoc`, and not `port!`. A key deleted meanwhile reads
+  as nil, as a deleted current key does; any other change fails the read
+  with `:konserve-rocksdb/changed-while-read` instead of returning a value
+  from another write."
   ^bytes [backing ^String sk {:keys [source header meta]}]
   (case source
     nil nil
@@ -400,13 +412,15 @@
     (let [lk (legacy/key-bytes source sk)]
       (if-some [ba (raw-get backing lk)]
         (legacy/decode-value ba sk lk)
-        (let [now (resolve-meta backing sk)]
+        (let [^java.util.Collection ks [(encode-key sk) (encode-key (str sk ".meta"))]
+              [^bytes v ^bytes entry] (vec (.multiGetAsList (raw backing) (ArrayList. ks)))
+              now (when (and v entry) (split-meta-entry entry))]
           (cond
-            (nil? now) nil
-            (and (= :raw (:source now))
+            (and now
                  (Arrays/equals ^bytes header ^bytes (:header now))
                  (Arrays/equals ^bytes meta ^bytes (:meta now)))
-            (raw-get backing (encode-key sk))
+            v
+            (and (nil? v) (nil? entry) (not (blob-exists? backing sk))) nil
             :else
             (throw (ex-info (str "konserve-rocksdb: " (pr-str sk) " changed while it was read")
                             {:type :konserve-rocksdb/changed-while-read :store-key sk}))))))))
@@ -698,22 +712,37 @@
               rk-meta (encode-key (str sk ".meta"))
               raw-val (raw-get backing rk)
               raw-meta (raw-get backing rk-meta)
+              ;; A write landing meanwhile can make the read fail with
+              ;; changed-while-read (or show the key moved); then try again,
+              ;; and the next look finds the write.
               pair (when-not (and raw-val raw-meta)
-                     (when-let [m (resolve-legacy backing sk)]
-                       (assoc m :value (read-value-from backing sk m))))
-              outcome (cond (and raw-val raw-meta) :superseded
-                            (and pair (:value pair)) :ported
-                            :else :orphan)
-              puts (if (= :ported outcome)
-                     [[rk-meta (meta-entry (:header pair) (:meta pair))] [rk (:value pair)]]
-                     [])]
-          (cond
-            (write-fenced! backing (fences (into [[rk raw-val] [rk-meta raw-meta]] legacy))
-                           puts (mapv first legacy))
-            outcome
-            (< attempt port-attempts) (recur (inc attempt))
-            :else (throw (ex-info "konserve-rocksdb: port! kept conflicting with writes of a key"
-                                  {:type :konserve-rocksdb/port-conflict :store-key sk}))))))))
+                     (try
+                       (let [m (resolve-legacy backing sk)]
+                         (if (= ::moved m)
+                           ::retry
+                           (when m (assoc m :value (read-value-from backing sk m)))))
+                       (catch clojure.lang.ExceptionInfo e
+                         (if (= :konserve-rocksdb/changed-while-read (:type (ex-data e)))
+                           ::retry
+                           (throw e)))))]
+          (if (= ::retry pair)
+            (if (< attempt port-attempts)
+              (recur (inc attempt))
+              (throw (ex-info "konserve-rocksdb: port! kept conflicting with writes of a key"
+                              {:type :konserve-rocksdb/port-conflict :store-key sk})))
+            (let [outcome (cond (and raw-val raw-meta) :superseded
+                                (and pair (:value pair)) :ported
+                                :else :orphan)
+                  puts (if (= :ported outcome)
+                         [[rk-meta (meta-entry (:header pair) (:meta pair))] [rk (:value pair)]]
+                         [])]
+              (cond
+                (write-fenced! backing (fences (into [[rk raw-val] [rk-meta raw-meta]] legacy))
+                               puts (mapv first legacy))
+                outcome
+                (< attempt port-attempts) (recur (inc attempt))
+                :else (throw (ex-info "konserve-rocksdb: port! kept conflicting with writes of a key"
+                                      {:type :konserve-rocksdb/port-conflict :store-key sk}))))))))))
 
 (defn- legacy-key-batch
   "Up to 1000 legacy RocksDB keys after `cursor`, or from the first."
@@ -780,9 +809,16 @@
                 (go-try- (write! this [] (into [(encode-key store-key)
                                                 (encode-key (str store-key ".meta"))]
                                                (legacy-deletes this [store-key]))))))
+  ;; A miss also drops any fenced read remembered for the key. A fenced
+  ;; create-if-absent never reads (konserve probes here, finds nothing, and
+  ;; goes straight to `-sync`), so an entry left by an earlier fenced read
+  ;; that never reached `-sync` (the read threw, or konserve's revision check
+  ;; refused it) would make it fence on stale bytes. konserve's per-key lock
+  ;; keeps this from racing the fenced operation it belongs to.
   (-blob-exists? [this store-key env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (blob-exists? this store-key))))
+                (go-try- (or (blob-exists? this store-key)
+                             (do (swap! read-cache dissoc store-key) false)))))
   ;; A copy of an absent key leaves `to` absent. Under nippy this put a frozen
   ;; nil, which read back as absent too. Only the value is copied, as before.
   ;;

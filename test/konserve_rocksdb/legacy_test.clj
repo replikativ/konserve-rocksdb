@@ -726,3 +726,59 @@
       #(is (= {:three 3} (k/get % :m3 nil sync))))
     (with-port-inside #'core/legacy-pairs any-call
       #(is (= {:m3 {:three 3}} (k/multi-get % [:m3] sync))))))
+
+(deftest a-twin-moved-mid-resolve-is-read-as-moved
+  ;; Both encodings hold a complete pair; the reader has read the older
+  ;; twin's .meta when port! moves the key, so the newer twin's .meta is gone
+  ;; when the reader gets to it. It must not settle for the older twin.
+  (let [dir (temp-dir)]
+    (try
+      (let [[old new] (current-entries dir :t ["old" "new"])]
+        (make-legacy! dir :t [[:released old] [:nippy-3-3 new]]))
+      (with-store [store dir]
+        (let [orig legacy/decode-meta
+              fired (atom false)]
+          (with-redefs [legacy/decode-meta (fn [& args]
+                                             (let [r (apply orig args)]
+                                               (when (compare-and-set! fired false true)
+                                                 (core/port! store))
+                                               r))]
+            (is (= "new" (k/get store :t nil sync))))
+          (is @fired)))
+      (finally (delete-tree dir)))))
+
+(deftest port-retries-a-key-written-while-it-reads-it
+  (let [dir (unzip-fixture)]
+    (try
+      (with-store [store dir]
+        (let [orig @#'core/read-value-from
+              fired (atom false)
+              result (with-redefs-fn {#'core/read-value-from
+                                      (fn [b sk r]
+                                        (when (and (contains? #{:released :nippy-3-3} (:source r))
+                                                   (= sk (key->store-key :m1))
+                                                   (compare-and-set! fired false true))
+                                          ;; a normal write lands between port!'s
+                                          ;; metadata read and its value read
+                                          (k/assoc store :m1 99 sync))
+                                        (orig b sk r))}
+                       #(core/port! store))]
+          (is @fired)
+          (is (empty? (:failed result)) "not reported as failed")
+          (is (= 99 (k/get store :m1 nil sync)))
+          (is (false? @(:legacy? (:backing store))))))
+      (finally (delete-tree dir)))))
+
+(deftest a-fenced-read-that-never-wrote-does-not-poison-a-later-create
+  (let [dir (temp-dir)]
+    (try
+      (with-store [store dir]
+        (k/assoc store :z 1 sync)
+        ;; A fenced read of :z, whose write never comes (it threw, or
+        ;; konserve's revision check refused it).
+        (layout/-read-header (layout/-create-blob (:backing store) (key->store-key :z) sync)
+                             (assoc sync :expected-revision 1))
+        (k/dissoc store :z sync)
+        (k/assoc store :z 2 (assoc sync :expected-revision k/absent))
+        (is (= 2 (k/get store :z nil sync))))
+      (finally (delete-tree dir)))))
