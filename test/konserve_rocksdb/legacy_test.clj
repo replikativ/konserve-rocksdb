@@ -6,8 +6,7 @@
    nippy is on the test classpath only, as the oracle: the fixtures are bytes
    frozen by nippy 3.1.1, 3.3.0, 3.4.2 and 3.10.0 and a store written by the
    released 0.2.26 jar; fixtures/*.clj are the scripts that wrote them."
-  (:require [clj-rocksdb]
-            [clojure.edn :as edn]
+  (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest testing is]]
@@ -570,16 +569,10 @@
     (is (contains? (get-in deps [:aliases :test :extra-deps]) 'com.taoensso/nippy) "a test one")))
 
 (deftest no-current-key-starts-with-the-legacy-prefix
-  (let [dir (temp-dir)]
-    (try
-      (let [rdb (clj-rocksdb/create-db (str dir) core/rocks-db-config)]
-        (try
-          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"may not start with \"NPY\""
-                                (clj-rocksdb/put rdb "NPY.ksv" (byte-array 1))))
-          (clj-rocksdb/put rdb "NPX" (byte-array 1))
-          (is (= ["NPX"] (map first (clj-rocksdb/iterator rdb))))
-          (finally (.close ^java.io.Closeable rdb))))
-      (finally (delete-tree dir)))))
+  (let [encode-key @#'core/encode-key]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"may not start with \"NPY\""
+                          (encode-key "NPY.ksv")))
+    (is (= "NPX" (str-of (encode-key "NPX"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Orphans: a value without its .meta, or a .meta without its value

@@ -1,6 +1,6 @@
 {:paths ["src"]
  :deps {org.clojure/clojure {:mvn/version "1.12.7"}
-        org.replikativ/clj-rocksdb {:mvn/version "0.1.36"}
+        org.rocksdb/rocksdbjni {:mvn/version "9.7.3"}
         ;; Decompress legacy (nippy) entries in konserve-rocksdb.legacy. Both
         ;; come with konserve already; named so that does not have to stay so.
         at.yawk.lz4/lz4-java {:mvn/version "1.15.0"}
