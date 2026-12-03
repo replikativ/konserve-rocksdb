@@ -6,9 +6,15 @@
             [clojure.core.async :refer [<!!]]
             [konserve.compliance-test :refer [compliance-test
                                               conditional-write-compliance-test]]
+            [konserve.impl.defaults :refer [key->store-key]]
+            [konserve.impl.storage-layout :refer [header-size]]
             [konserve-rocksdb.core :refer [connect-rocksdb-store
                                            delete-rocksdb-store
-                                           release-rocksdb]]))
+                                           release-rocksdb]])
+  (:import (java.nio ByteBuffer)
+           (java.nio.charset StandardCharsets)
+           (java.util Arrays)
+           (org.rocksdb FlushOptions OptimisticTransactionDB Options RocksDB RocksIterator)))
 
 (deftest rocksdb-compliance-sync-test
   (let [path "/tmp/rocks-db-sync-test"
@@ -188,3 +194,83 @@
         (finally
           (delete-rocksdb-store path)
           (doseq [f (reverse (file-seq (io/file root)))] (io/delete-file f true)))))))
+
+(deftest the-on-disk-format-has-no-serializer
+  (testing "a key is its store key's UTF-8 bytes, a value konserve's bytes as
+            they are, and a .meta entry konserve's header followed by its meta"
+    (let [path (str "/tmp/krdb-test-format-" (System/nanoTime))
+          blob (byte-array (map unchecked-byte (range 300)))]
+      (try
+        (let [s (connect-rocksdb-store path)]
+          (try
+            (k/assoc s :edn {:a 1} {:sync? true})
+            (k/bassoc s :bin blob {:sync? true})
+            (finally (release-rocksdb s))))
+        (let [entries (with-open [opts (Options.)
+                                  db (RocksDB/openReadOnly opts path)
+                                  ^RocksIterator it (.newIterator db)]
+                        (.seekToFirst it)
+                        (loop [acc {}]
+                          (if (.isValid it)
+                            (let [k (String. (.key it) StandardCharsets/UTF_8)
+                                  v (.value it)]
+                              (.next it)
+                              (recur (assoc acc k v)))
+                            acc)))
+              ks (map key->store-key [:edn :bin])]
+          (is (= (set (mapcat (fn [sk] [sk (str sk ".meta")]) ks)) (set (keys entries))))
+          (is (Arrays/equals blob ^bytes (get entries (key->store-key :bin)))
+              "a binary value is stored as written")
+          (doseq [sk ks
+                  :let [^bytes m (get entries (str sk ".meta"))]]
+            (is (= 1 (aget m 0)) "konserve's header comes first (layout version 1)")
+            (is (= (- (alength m) header-size) (.getInt (ByteBuffer/wrap m) 4))
+                "then exactly the meta-size bytes the header announces")))
+        (finally
+          (delete-rocksdb-store path))))))
+
+(deftest a-fenced-write-survives-lost-history-but-not-a-write
+  (testing "an optimistic transaction validates against the memtables only. When
+            enough writes to OTHER keys are flushed between its read and its
+            commit, the history is gone and the commit fails with TryAgain
+            although nobody wrote the fenced key. `write-fenced!` retries such a
+            conflict with a fresh read; a real write in between still refuses it.
+            A tiny write buffer makes the lost history cheap to provoke."
+    (let [path (str "/tmp/krdb-test-fence-history-" (System/nanoTime))
+          write-fenced! @#'konserve-rocksdb.core/write-fenced!
+          fences @#'konserve-rocksdb.core/fences
+          k (.getBytes "fenced-key")
+          v1 (byte-array [1])
+          v2 (byte-array [2])]
+      (RocksDB/loadLibrary)
+      (try
+        (with-open [opts (doto (Options.) (.setCreateIfMissing true) (.setWriteBufferSize 65536))
+                    db (OptimisticTransactionDB/open opts path)]
+          (let [backing {:db (atom {:db db})}
+                churn! (fn [tag]
+                         (dotimes [i 4]
+                           (.put db (.getBytes (str tag "-" i)) (byte-array 100000))
+                           (with-open [fo (FlushOptions.)] (.flush db fo))))]
+            (.put db k v1)
+            (testing "other keys written and flushed after the read"
+              (let [attempts (atom 0)
+                    check (fn [current]
+                            (let [ok ((fences [[k v1]]) current)]
+                              (when (= 1 (swap! attempts inc)) (churn! "a"))
+                              ok))]
+                (is (true? (write-fenced! backing check [[k v2]] [])))
+                (is (= 2 @attempts) "the first commit hit TryAgain and was retried")
+                (is (Arrays/equals v2 (.get db k)))))
+            (testing "the fenced key written after the read, and the history lost too"
+              (let [attempts (atom 0)
+                    check (fn [current]
+                            (let [ok ((fences [[k v2]]) current)]
+                              (when (= 1 (swap! attempts inc))
+                                (.put db k (byte-array [9]))
+                                (churn! "b"))
+                              ok))]
+                (is (false? (write-fenced! backing check [[k v1]] [])))
+                (is (= 2 @attempts) "retried once, and the fresh read saw the write")
+                (is (Arrays/equals (byte-array [9]) (.get db k)))))))
+        (finally
+          (doseq [f (reverse (file-seq (io/file path)))] (io/delete-file f true)))))))
