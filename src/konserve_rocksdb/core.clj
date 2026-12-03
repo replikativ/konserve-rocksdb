@@ -11,7 +11,7 @@
             [konserve.store :as store]
             [superv.async :refer [go-try-]]
             [clojure.core.async :as async]
-            [clj-rocksdb :as rocksdb]
+            [konserve-rocksdb.rocksdb :as rocksdb]
             [konserve-rocksdb.legacy :as legacy]
             [replikativ.logging :as log]
             [clojure.java.io :as io]
@@ -106,25 +106,14 @@
   {:header (Arrays/copyOfRange entry 0 (int header-size))
    :meta (Arrays/copyOfRange entry (int header-size) (alength entry))})
 
-(def rocks-db-config
-  {:key-encoder encode-key
-   :key-decoder decode-key
-   :val-encoder check-bytes
-   :val-decoder identity
-   ;; Opens an OptimisticTransactionDB, which is what a fenced write needs. It
-   ;; costs nothing otherwise — an OptimisticTransactionDB IS a RocksDB, so
-   ;; every other operation is unchanged.
-   :transactional? true
-   :create-if-missing? true})
-
 (extend-protocol PBackingLock
   Boolean
   (-release [_ env]
     (if (:sync? env) nil (go-try- nil))))
 
 ;; ---------------------------------------------------------------------------
-;; Raw access. Everything below works on RocksDB keys as bytes; clj-rocksdb's
-;; encoders are only for callers of `rocks-db-config`.
+;; Raw access. Everything below works on RocksDB keys and values as bytes,
+;; on rocksdbjni directly; `konserve-rocksdb.rocksdb` opens the database.
 
 (defn- raw ^RocksDB [backing]
   (:db @(:db backing)))
@@ -139,9 +128,8 @@
   (.keyExists (raw backing) k))
 
 (defn- write!
-  "`puts` ([key value] byte pairs) and `deletes` (keys) in one atomic write.
-  Not `rocksdb/batch`: clj-rocksdb 0.1.36 gives each batch a `WriteOptions`
-  it never closes, a native allocation per call."
+  "`puts` ([key value] byte pairs) and `deletes` (keys) in one atomic write,
+  closing the batch and its `WriteOptions` (native allocations) after."
   [backing puts deletes]
   (with-open [wb (WriteBatch.)
               wo (WriteOptions.)]
@@ -177,10 +165,9 @@
   checks them again against what the caller expects: a real write in between
   changes them and fails the check, a flush does not.
 
-  The transaction API directly, not `rocksdb/compare-and-put!`: that compares
-  one key and puts, and a write here also deletes the key's legacy entries,
-  and a write over a legacy entry fences both the legacy key it read and the
-  current key it must not find."
+  A write here may fence several keys and also delete, since it removes the
+  key's legacy entries, and a write over a legacy entry fences both the
+  legacy key it read and the current key it must not find."
   [backing check puts deletes]
   (let [^OptimisticTransactionDB otdb (raw backing)
         attempt! (fn []
@@ -662,8 +649,8 @@
   is the position of the page's last key, or nil when the database has no
   key after it.
 
-  A raw iterator rather than `rocksdb/iterator`, which decodes every value it
-  passes: a page needs keys only, and a value is a whole blob."
+  An iterator that copies keys only: a page needs no values, and a value is
+  a whole blob."
   [backing cursor limit]
   (with-open [^RocksIterator it (.newIterator (raw backing))]
     (if (some? cursor)
@@ -772,7 +759,7 @@
   "Open the database at `path` into the backing, and note whether it holds
   legacy entries (one seek)."
   [backing path]
-  (let [rdb (rocksdb/create-db path rocks-db-config)
+  (let [rdb (rocksdb/open path)
         legacy? (try (any-legacy-key? (:db rdb))
                      (catch Throwable t (.close ^Closeable rdb) (throw t)))]
     (reset! (:legacy? backing) legacy?)
@@ -883,10 +870,10 @@
                 (go-try- (database-exists? path))))
   (-sync-store [_ env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (rocksdb/sync @db))))
+                (go-try- (rocksdb/sync! @db))))
   (-delete-store [_ env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (rocksdb/destroy-db path))))
+                (go-try- (rocksdb/destroy! path))))
   (-keys [this env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (loop [cursor nil acc []]

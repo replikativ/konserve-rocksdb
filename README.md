@@ -1,6 +1,6 @@
 # konserve-rocksdb
 
-A [RocksDB](https://rocksdb.org/) backend for [konserve](https://github.com/replikativ/konserve), using [clj-rocksdb](https://github.com/replikativ/clj-rocksdb).
+A [RocksDB](https://rocksdb.org/) backend for [konserve](https://github.com/replikativ/konserve), on [rocksdbjni](https://github.com/facebook/rocksdb/tree/main/java) directly.
 
 ## Usage
 

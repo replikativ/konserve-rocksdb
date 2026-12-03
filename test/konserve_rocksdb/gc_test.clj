@@ -3,14 +3,18 @@
   uses to avoid listing every key at once."
   (:require [clojure.test :refer [deftest testing is]]
             [clojure.core.async :refer [<!!]]
-            [clj-rocksdb :as rocksdb]
             [konserve.core :as k]
             [konserve.gc :as gc]
             [konserve.impl.storage-layout :as layout]
             [konserve-rocksdb.core :refer [connect-rocksdb-store
                                            delete-rocksdb-store
                                            release-rocksdb]])
-  (:import (java.util Date)))
+  (:import (java.nio.charset StandardCharsets)
+           (java.util Date)
+           (org.rocksdb RocksDB RocksIterator)))
+
+(defn- db ^RocksDB [store] (:db @(:db (:backing store))))
+(defn- utf8 ^bytes [^String s] (.getBytes s StandardCharsets/UTF_8))
 
 (defn- with-store [path f]
   (try (delete-rocksdb-store path) (catch Exception _ nil))
@@ -23,8 +27,12 @@
 (defn- physical-keys
   "Every key in the database, `.meta` entries included."
   [store]
-  (with-open [it (rocksdb/iterator @(:db (:backing store)))]
-    (mapv first it)))
+  (with-open [^RocksIterator it (.newIterator (db store))]
+    (.seekToFirst it)
+    (loop [ks []]
+      (if (.isValid it)
+        (let [k (String. (.key it) StandardCharsets/UTF_8)] (.next it) (recur (conj ks k)))
+        ks))))
 
 (defn- page [backing cursor limit sync?]
   (if sync?
@@ -55,7 +63,7 @@
             (dotimes [i 23] (k/assoc store [:k i] {:v i} {:sync? true}))
             ;; Not a konserve blob: pages list what `-keys` lists, artifacts
             ;; included, and leave it to konserve to skip them.
-            (rocksdb/put @(:db backing) "artifact.tmp" (.getBytes "x"))
+            (.put (db store) (utf8 "artifact.tmp") (utf8 "x"))
             (let [listed (listed-keys backing)
                   whole (page backing nil 1000 sync?)]
               (is (= 24 (count listed)))
@@ -79,7 +87,7 @@
               (testing "a cursor deleted since its page resumes after it"
                 (let [p1 (page backing nil 5 sync?)
                       cursor (:cursor p1)]
-                  (rocksdb/delete @(:db backing) cursor)
+                  (.delete (db store) (utf8 cursor))
                   (is (= (take 5 (drop 5 (:keys whole)))
                          (:keys (page backing cursor 5 sync?)))))))))))))
 
@@ -107,7 +115,7 @@
             (testing "a key whose value is gone but whose .meta stayed is deleted whole"
               (k/assoc store [:orphan] 1 {:sync? true})
               (let [value-key (first (filter #(not (.endsWith ^String % ".meta")) (physical-keys store)))]
-                (rocksdb/delete @(:db (:backing store)) value-key))
+                (.delete (db store) (utf8 value-key)))
               (is (= 1 (count (physical-keys store))) "only the .meta entry is left")
               (is (= #{[:orphan]} (set (run (k/batch-dissoc store [[:orphan]] opts)))))
               (is (empty? (physical-keys store))))
@@ -116,25 +124,20 @@
               (is (= 2 (count (physical-keys store))))
               (k/dissoc store [:single] {:sync? true})
               (is (empty? (physical-keys store))))
-            (testing "writes and deletes do not go through clj-rocksdb's batch,
-                      which leaks a native WriteOptions per call"
-              (with-redefs [rocksdb/batch (fn [& _] (throw (ex-info "rocksdb/batch used" {})))]
-                (k/assoc store [:w] 1 {:sync? true})
-                (k/assoc store [:w] 2 {:sync? true})
-                (k/dissoc store [:w] {:sync? true})
-                (k/assoc store [:w] 3 {:sync? true})
-                (is (= #{[:w]} (set (run (k/batch-dissoc store [[:w]] opts))))))
+            (testing "writes and deletes, single and batched, leave nothing behind"
+              (k/assoc store [:w] 1 {:sync? true})
+              (k/assoc store [:w] 2 {:sync? true})
+              (k/dissoc store [:w] {:sync? true})
+              (k/assoc store [:w] 3 {:sync? true})
+              (is (= #{[:w]} (set (run (k/batch-dissoc store [[:w]] opts)))))
               (is (empty? (physical-keys store))))
             (testing "an unfenced write puts the value and its .meta in one write"
               (let [orig @#'konserve-rocksdb.core/write!
-                    orig-put rocksdb/put
-                    writes (atom [])
-                    puts (atom [])]
-                (with-redefs [konserve-rocksdb.core/write! (fn [b puts deletes] (swap! writes conj {:put puts :delete deletes}) (orig b puts deletes))
-                              rocksdb/put (fn [db k v] (swap! puts conj k) (orig-put db k v))]
+                    writes (atom [])]
+                (with-redefs [konserve-rocksdb.core/write! (fn [b puts deletes] (swap! writes conj {:put puts :delete deletes}) (orig b puts deletes))]
                   (k/assoc store [:one-write] 1 {:sync? true}))
                 (is (some #(= 2 (count (:put %))) @writes) "two entries, one write")
-                (is (not-any? #(.endsWith ^String % ".meta") @puts) "no separate metadata put")
+                (is (not-any? #(= 1 (count (:put %))) @writes) "no separate metadata put")
                 (is (= 1 (k/get store [:one-write] nil {:sync? true})))
                 (k/dissoc store [:one-write] {:sync? true})))
             (testing "a failed chunk is reported failed and its keys stay"
@@ -179,8 +182,7 @@
                   ;; 1000, so a full listing would be one page, not five;
                   ;; sweep!'s two other ways to delete are `k/multi-dissoc` and
                   ;; `k/dissoc`.
-                  deleted (with-redefs [rocksdb/iterator (refuse "a full listing")
-                                        k/multi-dissoc (refuse "the atomic multi-key fallback")
+                  deleted (with-redefs [k/multi-dissoc (refuse "the atomic multi-key fallback")
                                         k/dissoc (refuse "single-key deletes")
                                         konserve-rocksdb.core/key-page (fn [db c limit] (swap! pages inc) (page-fn db c limit))
                                         konserve-rocksdb.core/write! (fn [b puts deletes] (when (seq deletes) (swap! multi-deletes inc)) (batch-fn b puts deletes))]
