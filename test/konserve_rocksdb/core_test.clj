@@ -14,7 +14,7 @@
   (:import (java.nio ByteBuffer)
            (java.nio.charset StandardCharsets)
            (java.util Arrays)
-           (org.rocksdb Options RocksDB RocksIterator)))
+           (org.rocksdb FlushOptions OptimisticTransactionDB Options RocksDB RocksIterator)))
 
 (deftest rocksdb-compliance-sync-test
   (let [path "/tmp/rocks-db-sync-test"
@@ -228,3 +228,49 @@
                 "then exactly the meta-size bytes the header announces")))
         (finally
           (delete-rocksdb-store path))))))
+
+(deftest a-fenced-write-survives-lost-history-but-not-a-write
+  (testing "an optimistic transaction validates against the memtables only. When
+            enough writes to OTHER keys are flushed between its read and its
+            commit, the history is gone and the commit fails with TryAgain
+            although nobody wrote the fenced key. `write-fenced!` retries such a
+            conflict with a fresh read; a real write in between still refuses it.
+            A tiny write buffer makes the lost history cheap to provoke."
+    (let [path (str "/tmp/krdb-test-fence-history-" (System/nanoTime))
+          write-fenced! @#'konserve-rocksdb.core/write-fenced!
+          fences @#'konserve-rocksdb.core/fences
+          k (.getBytes "fenced-key")
+          v1 (byte-array [1])
+          v2 (byte-array [2])]
+      (RocksDB/loadLibrary)
+      (try
+        (with-open [opts (doto (Options.) (.setCreateIfMissing true) (.setWriteBufferSize 65536))
+                    db (OptimisticTransactionDB/open opts path)]
+          (let [backing {:db (atom {:db db})}
+                churn! (fn [tag]
+                         (dotimes [i 4]
+                           (.put db (.getBytes (str tag "-" i)) (byte-array 100000))
+                           (with-open [fo (FlushOptions.)] (.flush db fo))))]
+            (.put db k v1)
+            (testing "other keys written and flushed after the read"
+              (let [attempts (atom 0)
+                    check (fn [current]
+                            (let [ok ((fences [[k v1]]) current)]
+                              (when (= 1 (swap! attempts inc)) (churn! "a"))
+                              ok))]
+                (is (true? (write-fenced! backing check [[k v2]] [])))
+                (is (= 2 @attempts) "the first commit hit TryAgain and was retried")
+                (is (Arrays/equals v2 (.get db k)))))
+            (testing "the fenced key written after the read, and the history lost too"
+              (let [attempts (atom 0)
+                    check (fn [current]
+                            (let [ok ((fences [[k v2]]) current)]
+                              (when (= 1 (swap! attempts inc))
+                                (.put db k (byte-array [9]))
+                                (churn! "b"))
+                              ok))]
+                (is (false? (write-fenced! backing check [[k v1]] [])))
+                (is (= 2 @attempts) "retried once, and the fresh read saw the write")
+                (is (Arrays/equals (byte-array [9]) (.get db k)))))))
+        (finally
+          (doseq [f (reverse (file-seq (io/file path)))] (io/delete-file f true)))))))

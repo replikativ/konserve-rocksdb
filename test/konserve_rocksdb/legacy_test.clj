@@ -671,3 +671,19 @@
                              ^bytes (.get ^RocksDB (:db @(:db backing)) (utf8 sk)))
               "the fenced write went through")))
       (finally (delete-tree dir)))))
+
+(deftest a-key-with-a-current-value-and-a-legacy-pair-is-listed-once
+  ;; A current value without its .meta (not a complete pair) beside a complete
+  ;; legacy pair: reads use the legacy pair, and the listing names the key
+  ;; once, at the current value's position.
+  (let [dir (unzip-fixture)
+        sk (key->store-key :m2)]
+    (try
+      (raw-edit! dir [[(utf8 sk) (byte-array [1 2 3])]] [])
+      (with-store [store dir]
+        (let [listed (vec (layout/-keys (:backing store) sync))]
+          (is (= 1 (count (filter #{sk} listed))))
+          (is (= (count listed) (count (set listed)))))
+        (is (= "two" (k/get store :m2 nil sync)) "the complete pair is what reads see")
+        (is (= 1 (count (filter #{:m2} (map :key (k/keys store sync)))))))
+      (finally (delete-tree dir)))))

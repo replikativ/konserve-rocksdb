@@ -161,41 +161,59 @@
                 (if expected (Arrays/equals v expected) (nil? v))))
             kvs)))
 
+(def ^:private ^:const fenced-attempts 8)
+
 (defn- write-fenced!
   "`puts` and `deletes` in one optimistic transaction that commits only if
   `check` holds. `check` is given a function from a key to its current bytes,
   read with `getForUpdate`, so nobody can write a key it read before the
-  commit. True when it committed, false when the check failed or the commit
-  conflicted.
+  commit. True when it committed, false when the check failed.
+
+  A commit can also fail with Busy or TryAgain when nobody wrote a fenced
+  key: an optimistic transaction validates against the memtables only, and
+  after a flush (automatic, or forced by `port!`'s compaction) the history it
+  needs is gone (`max_write_buffer_size_to_maintain` is 0 by default). So a
+  conflict is retried with a new transaction, which reads the keys again and
+  checks them again against what the caller expects: a real write in between
+  changes them and fails the check, a flush does not.
 
   The transaction API directly, not `rocksdb/compare-and-put!`: that compares
   one key and puts, and a write here also deletes the key's legacy entries,
   and a write over a legacy entry fences both the legacy key it read and the
   current key it must not find."
   [backing check puts deletes]
-  (let [^OptimisticTransactionDB otdb (raw backing)]
-    (with-open [wo (WriteOptions.)
-                ro (ReadOptions.)]
-      (let [^Transaction txn (.beginTransaction otdb wo)]
-        (try
-          ;; `getForUpdate`, so each read is a precondition of the commit: a
-          ;; write by anyone else to a fenced key in between fails the commit.
-          (if (check (fn [^bytes k] (.getForUpdate txn ro k true)))
-            (do (doseq [[^bytes k ^bytes v] puts]
-                  (.put txn k (check-bytes v)))
-                (doseq [^bytes k deletes]
-                  (.delete txn k))
-                (.commit txn)
-                true)
-            (do (.rollback txn) false))
-          (catch RocksDBException e
-            (.rollback txn)
-            (if (contains? #{Status$Code/Busy Status$Code/TryAgain}
-                           (some-> (.getStatus e) .getCode))
-              ;; A commit conflict IS the refusal, not an error to propagate.
-              false
-              (throw e)))
-          (finally (.close txn)))))))
+  (let [^OptimisticTransactionDB otdb (raw backing)
+        attempt! (fn []
+                   (with-open [wo (WriteOptions.)
+                               ro (ReadOptions.)]
+                     (let [^Transaction txn (.beginTransaction otdb wo)]
+                       (try
+                         ;; `getForUpdate`, so each read is a precondition of the
+                         ;; commit: a write by anyone else to a fenced key in
+                         ;; between fails the commit.
+                         (if (check (fn [^bytes k] (.getForUpdate txn ro k true)))
+                           (do (doseq [[^bytes k ^bytes v] puts]
+                                 (.put txn k (check-bytes v)))
+                               (doseq [^bytes k deletes]
+                                 (.delete txn k))
+                               (.commit txn)
+                               :committed)
+                           (do (.rollback txn) :refused))
+                         (catch RocksDBException e
+                           (.rollback txn)
+                           (if (contains? #{Status$Code/Busy Status$Code/TryAgain}
+                                          (some-> (.getStatus e) .getCode))
+                             :conflict
+                             (throw e)))
+                         (finally (.close txn))))))]
+    (loop [n 1]
+      (case (attempt!)
+        :committed true
+        :refused false
+        :conflict (if (< n fenced-attempts)
+                    (recur (inc n))
+                    ;; Writers kept winning the key; that is the refusal.
+                    false)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Legacy entries
@@ -531,11 +549,12 @@
 ;; current ones that sort below "N" (store keys starting with a digit) and
 ;; above it (starting with a-f). A listing walks that physical order once and
 ;; names each entry by its store key: a current key as it is, a legacy key
-;; decoded. A legacy key is listed only at the value of its store key's first
-;; complete legacy pair (value and `.meta` in one encoding), and only when
-;; the key has no complete current pair; orphans are not listed, as they are
-;; absent to reads. Current keys are listed as they are, artifacts included,
-;; as before: konserve skips its own.
+;; decoded. Current keys are listed as they are, artifacts included, as
+;; before: konserve skips its own. A legacy key is listed only at the value
+;; of its store key's first complete legacy pair (value and `.meta` in one
+;; encoding), and only when the store key has no current value, which would
+;; be listed already; legacy orphans are not listed, as they are absent to
+;; reads.
 ;; Each of those decisions depends only on the store, not on where a page
 ;; starts, so pages compose: every key is listed once, at one fixed position.
 ;;
@@ -562,11 +581,13 @@
                                :raw-key (legacy/hex k) :error (ex-message e)})
                     nil))]
       ;; Listed where the first complete legacy pair's value is, and only
-      ;; when the key has no complete current pair (listed there instead).
+      ;; when the key has no current value: a current key is listed where it
+      ;; is (as every current key is, complete or not), so this one would
+      ;; name it twice.
       (when (and sk
                  (not (str/ends-with? sk ".meta"))
                  (not (str/starts-with? sk "NPY"))
-                 (not (raw-complete? backing sk)))
+                 (not (present? backing (encode-key sk))))
         (when-let [enc (first (legacy-pairs backing sk))]
           (when (Arrays/equals k (legacy/key-bytes enc sk))
             sk))))

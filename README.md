@@ -82,8 +82,12 @@ opens and works as it is, with nothing converted up front:
   their store key, each once.
 - **`konserve-rocksdb.core/port!`** optionally rewrites every remaining legacy
   entry now, one transaction per key, while the store is in use, deletes
-  orphans, and compacts the old key range. Nobody has to run it. A
-  conditional write in flight while it runs is not disturbed.
+  orphans, and compacts the old key range. Nobody has to run it. Orphans
+  include leftover legacy `<key>.backup` values: konserve never reads them,
+  and they are only the pre-write copy an old write that crashed may have
+  left. A conditional write in flight while it runs still succeeds: a key
+  rewritten with the same bytes passes its fence, and a commit that loses its
+  conflict history to a flush is retried.
 
 Legacy entries are read by a small decoder in `konserve-rocksdb.legacy`, not by
 nippy: it understands exactly what konserve-rocksdb ever stored (strings,
