@@ -1106,7 +1106,9 @@
                (when-not (database-exists? path)
                  (throw (ex-info (str "RocksDB store does not exist at path: " path)
                                  {:path path :config config})))
-               (connect-rocksdb-store path))))
+               (connect-rocksdb-store path (select-keys config [:config :default-serializer
+                                                                :serializers :read-handlers
+                                                                :write-handlers :buffer-size])))))
 
 (defmethod store/-create-store :rocksdb
   [{:keys [path] :as config} opts]
@@ -1115,7 +1117,9 @@
                (when (database-exists? path)
                  (throw (ex-info (str "RocksDB store already exists at path: " path)
                                  {:path path :config config})))
-               (connect-rocksdb-store path))))
+               (connect-rocksdb-store path (select-keys config [:config :default-serializer
+                                                                :serializers :read-handlers
+                                                                :write-handlers :buffer-size])))))
 
 (defmethod store/-store-exists? :rocksdb
   [{:keys [path] :as config} opts]
