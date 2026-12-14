@@ -5,7 +5,7 @@
         ;; come with konserve already; named so that does not have to stay so.
         at.yawk.lz4/lz4-java {:mvn/version "1.15.0"}
         org.replikativ/zstd-java {:mvn/version "0.1.16"}
-        org.replikativ/konserve {:mvn/version "0.9.415"}
+        org.replikativ/konserve {:mvn/version "0.9.417"}
         org.replikativ/superv.async {:mvn/version "0.3.56"}}
  :aliases {:dev {:extra-paths ["test"]
                  :extra-deps {com.taoensso/nippy {:mvn/version "3.10.0"}}}

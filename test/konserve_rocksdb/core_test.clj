@@ -1,6 +1,7 @@
 (ns konserve-rocksdb.core-test
   (:require [clojure.test :refer [deftest testing is]]
             [konserve.core :as k]
+            [konserve.secret :as secret]
             [konserve.store :as store]
             [clojure.java.io :as io]
             [clojure.core.async :refer [<!!]]
@@ -274,3 +275,22 @@
                 (is (Arrays/equals (byte-array [9]) (.get db k)))))))
         (finally
           (doseq [f (reverse (file-seq (io/file path)))] (io/delete-file f true)))))))
+
+(deftest wrapped-encryption-through-store-api
+  (let [id (random-uuid)
+        opts {:sync? true}
+        key (secret/secret (apply str (repeat 64 "a")))
+        spec (assoc {:backend :rocksdb :id id :path (str "/tmp/konserve-rocksdb-" id)}
+                    :config {:encoding {:encryptor {:type :aes-gcm :key key}}})]
+    (try
+      (let [created (store/create-store spec opts)]
+        (try
+          (is (= key (get-in created [:config :encryptor :key])))
+          (k/assoc created :example 42 opts)
+          (finally (store/release-store spec created opts))))
+      (let [connected (store/connect-store spec opts)]
+        (try
+          (is (= key (get-in connected [:config :encryptor :key])))
+          (is (= 42 (k/get connected :example nil opts)))
+          (finally (store/release-store spec connected opts))))
+      (finally (store/delete-store spec opts)))))
