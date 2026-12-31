@@ -73,10 +73,52 @@
       (try
         (is (= :process (k/conditional-write-domain store))
             "RocksDB holds an exclusive OS lock on the directory, so no other process can reach it")
+        (is (k/conditional-dissoc? store) "the contract must not pass by refusing deletes")
         (conditional-write-compliance-test store)
         (finally
           (release-rocksdb store)
           (delete-rocksdb-store path :opts {:sync? true}))))))
+
+(deftest conditional-delete-keeps-a-newer-value
+  (testing "a write lands after konserve read the key for a conditional delete and
+            before RocksDB deletes. konserve's own check has passed by then, so only
+            the transaction can refuse. The other writer is `multi-assoc` and
+            `multi-dissoc`, which take no per-key lock."
+    (let [path "/tmp/krdb-test-cond-delete"
+          opts {:sync? true}
+          _ (delete-rocksdb-store path)
+          store (connect-rocksdb-store path)
+          write-fenced! @#'konserve-rocksdb.core/write-fenced!]
+      (try
+        (doseq [sync? [true false]
+                [change meanwhile] {:replaced #(k/multi-assoc store {% :newer} opts)
+                                    :deleted #(k/multi-dissoc store [%] opts)}
+                :let [key [:contested sync? change]
+                      delete! (fn [rev]
+                                (try (let [r (k/dissoc store key {:sync? sync? :expected-revision rev})]
+                                       (if sync? r (<!! r)))
+                                     (catch Exception e e)))]]
+          (k/assoc store key :read opts)
+          (let [rev (k/revision store key opts)
+                refusal (with-redefs [konserve-rocksdb.core/write-fenced!
+                                      (fn [& args]
+                                        (meanwhile key)
+                                        (apply write-fenced! args))]
+                          (delete! rev))]
+            (is (= :konserve/revision-mismatch (:type (ex-data refusal)))))
+          (when (= :replaced change)
+            (is (= :newer (k/get store key nil opts)))
+            (is (true? (delete! (k/revision store key opts)))))
+          (is (false? (k/exists? store key opts)))
+          (with-open [^RocksIterator it (.newIterator ^RocksDB (:db @(:db (:backing store))))]
+            (.seekToFirst it)
+            (is (false? (.isValid it)) "neither entry is left"))
+          (k/assoc store key :again (assoc opts :expected-revision k/absent))
+          (is (= :again (k/get store key nil opts)))
+          (k/dissoc store key opts))
+        (finally
+          (release-rocksdb store)
+          (delete-rocksdb-store path))))))
 
 (deftest rocksdb-concurrent-fenced-counter-test
   (testing "concurrent increments converge and none is lost.
@@ -92,14 +134,8 @@
             stays green. It is a test of the whole stack behaving correctly under
             threads, not evidence that the fence works.
 
-            Driving it the other way, with independent lock registries over one
-            backing, does fail (55 of 60) — but that state cannot be produced
-            through the public API, and it fails for a reason documented at the
-            read cache in core.clj rather than because the fence is wrong.
-
-            What the fence buys here is written in that comment too: the metadata
-            entry and the value entry land in ONE transaction, where they used to
-            be two puts that could tear."
+            What the fence buys here: the metadata entry and the value entry land
+            in ONE transaction, where they used to be two puts that could tear."
     (let [path "/tmp/rocks-db-conc-test"
           _ (delete-rocksdb-store path :opts {:sync? true})
           store (connect-rocksdb-store path :opts {:sync? true})

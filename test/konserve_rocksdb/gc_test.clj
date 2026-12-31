@@ -159,7 +159,7 @@
                 (is (every? #(= 1 (k/get store % nil {:sync? true})) (keys failed)))
                 (is (every? #(nil? (k/get store % nil {:sync? true})) deleted))))))))))
 
-(deftest sweep-reads-pages-and-deletes-in-batches
+(deftest sweep-reads-pages-and-deletes-conditionally
   (doseq [sync? [true false]]
     (testing (str "sync? " sync?)
       (with-store (str "/tmp/krdb-test-sweep-" sync?)
@@ -168,31 +168,26 @@
                 reachable (set (take 7 ks))
                 unreachable (set (drop 7 ks))
                 pages (atom 0)
-                multi-deletes (atom 0)
+                fenced-deletes (atom 0)
                 page-fn @#'konserve-rocksdb.core/key-page
-                batch-fn @#'konserve-rocksdb.core/write!
-                refuse (fn [what] (fn [& _] (throw (ex-info (str "sweep used " what) {}))))]
+                fenced-fn @#'konserve-rocksdb.core/write-fenced!]
             (doseq [key ks] (k/assoc store key {:v key} {:sync? true}))
-            (is (k/batch-delete-capable? store) "so sweep! deletes through batch-dissoc")
+            (is (k/conditional-dissoc? store) "so sweep! keeps a key rewritten after it was listed")
             (Thread/sleep 5)
             (let [cutoff (Date.)
                   ;; Observed at the RocksDB calls and konserve's public API:
                   ;; konserve calls the backing's protocol methods through
                   ;; call-site caches, past any redef. `-keys` reads pages of
-                  ;; 1000, so a full listing would be one page, not five;
-                  ;; sweep!'s two other ways to delete are `k/multi-dissoc` and
-                  ;; `k/dissoc`.
-                  deleted (with-redefs [k/multi-dissoc (refuse "the atomic multi-key fallback")
-                                        k/dissoc (refuse "single-key deletes")
-                                        konserve-rocksdb.core/key-page (fn [db c limit] (swap! pages inc) (page-fn db c limit))
-                                        konserve-rocksdb.core/write! (fn [b puts deletes] (when (seq deletes) (swap! multi-deletes inc)) (batch-fn b puts deletes))]
+                  ;; 1000, so a full listing would be one page, not five.
+                  deleted (with-redefs [konserve-rocksdb.core/key-page (fn [db c limit] (swap! pages inc) (page-fn db c limit))
+                                        konserve-rocksdb.core/write-fenced! (fn [& args] (swap! fenced-deletes inc) (apply fenced-fn args))]
                             (if sync?
                               (gc/sweep! store reachable cutoff 3 {:sync? true :page-size 4})
                               (let [r (<!! (gc/sweep! store reachable cutoff 3 {:sync? false :page-size 4}))]
                                 (if (instance? Throwable r) (throw r) r))))]
               (is (= unreachable deleted) "exactly the unreachable keys")
               (is (<= 5 @pages) "20 keys in pages of 4: no full listing")
-              (is (pos? @multi-deletes) "deleted through the derived batch path")
+              (is (= 13 @fenced-deletes) "one transaction per deleted key")
               (is (= reachable (set (map :key (k/keys store {:sync? true})))))
               (is (= 14 (count (physical-keys store))) "a value and a .meta entry per reachable key")
               (is (every? #(= {:v %} (k/get store % nil {:sync? true})) reachable)))))))))

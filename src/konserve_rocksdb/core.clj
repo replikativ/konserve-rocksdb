@@ -4,7 +4,8 @@
             [konserve.protocols :as protocols]
             [konserve.encryptor :refer [associated-data]]
             [konserve.impl.storage-layout :refer [PBackingStore PBackingBlob PBackingLock
-                                                  PBackingOpen PKeyPageBackingStore
+                                                  PBackingOpen PConditionalDeleteBackingStore
+                                                  PKeyPageBackingStore
                                                   PMultiWriteBackingStore PMultiReadBackingStore
                                                   -delete-store header-size parse-header]]
             [konserve.utils :refer [async+sync *default-sync-translation*]]
@@ -440,22 +441,46 @@
   [backing key data env]
   (let [r (resolve-meta backing key)]
     (swap! data merge (select-keys r [:header :meta]) {:source (:source r ::none)})
-    ;; Remember what was read for a fenced `-sync`, and only for one. The read
-    ;; preceding a conditional write carries `:expected-revision` in its env,
-    ;; so we can tell — caching on every read would hold the metadata of every
-    ;; key a store ever touched. The raw bytes, in whichever format they came,
-    ;; since that is what the fence compares.
-    (when (:expected-revision env)
-      (swap! (:read-cache backing) assoc key
-             (if r
-               (let [[k bytes] (:fence r)]
-                 {:key k :bytes bytes :source (:source r)
-                  ;; What `port!` would turn this legacy entry into.
-                  :converted (when-not (= :raw (:source r))
-                               (try (meta-entry (:header r) (:meta r))
-                                    (catch clojure.lang.ExceptionInfo _ nil)))})
-               ::absent)))
+    ;; Remember what was read for the conditional write or delete this read
+    ;; belongs to; konserve gives each such operation a cell of its own. The raw
+    ;; bytes, in whichever format they came, since that is what the fence
+    ;; compares.
+    (when-let [cell (:fence-cell env)]
+      (reset! cell
+              (when r
+                (let [[k bytes] (:fence r)]
+                  {:key k :bytes bytes :source (:source r)
+                   ;; What `port!` would turn this legacy entry into.
+                   :converted (when-not (= :raw (:source r))
+                                (try (meta-entry (:header r) (:meta r))
+                                     (catch clojure.lang.ExceptionInfo _ nil)))}))))
     r))
+
+(defn- unchanged-since
+  "A check for `write-fenced!`: the metadata entry of the key is still what
+  `read`, the content of a `:fence-cell`, says, or still absent when that is
+  nil. `rk-meta` is the key's current `.meta` key.
+
+  Over a legacy entry it reads the legacy key and the current `.meta` key, and
+  holds when either
+    - the legacy entry is unchanged and no current one exists, or
+    - the legacy entry is gone and the current one holds exactly the header
+      and meta bytes that were read: `port!` (or anything) rewrote the same
+      write in the new format.
+  The second is sound because konserve's metadata changes on every write
+  (`:revision`, `:last-write`): equal bytes are the same write, which is all
+  a fence on the raw entry checks too. Every write of a key deletes its
+  legacy entries, so any other write in between fails it."
+  [{:keys [key bytes source ^bytes converted] :as read} rk-meta]
+  (cond
+    (nil? read) (fences [[rk-meta nil]])
+    (= :raw source) (fences [[key bytes]])
+    :else (fn [current]
+            (let [^bytes lv (current key)
+                  ^bytes rm (current rk-meta)]
+              (or (and (Arrays/equals lv ^bytes bytes) (nil? rm))
+                  (and (nil? lv) (some? converted)
+                       (Arrays/equals rm converted)))))))
 
 (defn- blob-value [backing key data]
   (or (:value @data)
@@ -485,60 +510,23 @@
                        ;; counter can do. Both together are the compare-and-set.
                        ;;
                        ;; The fence is on the META entry, because that is where the
-                       ;; revision lives — the bytes `-read-header` read, in whichever
-                       ;; format. Over a legacy entry it reads the legacy key and the
-                       ;; current `.meta` key, and holds when either
-                       ;;   - the legacy entry is unchanged and no current one exists, or
-                       ;;   - the legacy entry is gone and the current one holds exactly
-                       ;;     the header and meta bytes that were read: `port!` (or
-                       ;;     anything) rewrote the same write in the new format.
-                       ;; The second is sound because konserve's metadata changes on
-                       ;; every write (`:revision`, `:last-write`): equal bytes are the
-                       ;; same write, which is all a fence on the raw entry checks too.
-                       ;; Every write of a key deletes its legacy entries, so any other
-                       ;; write in between fails it. The new entries and the legacy
-                       ;; deletes are in the one transaction, so a fenced write cannot
-                       ;; leave the metadata ahead of the value, or a legacy twin behind.
+                       ;; revision lives — the bytes `-read-header` read, see
+                       ;; `unchanged-since`. The new entries and the legacy deletes
+                       ;; are in the one transaction, so a fenced write cannot leave
+                       ;; the metadata ahead of the value, or a legacy twin behind.
                        ;;
-                       ;; What was read is remembered by `-read-header`, since
-                       ;; `-sync` runs on a DIFFERENT blob record than the read did.
-                       ;; No entry means no read happened, which for a fenced write
+                       ;; `-sync` runs on a DIFFERENT blob record than the read did,
+                       ;; so what was read comes in the operation's `:fence-cell`. An
+                       ;; empty cell means no read happened, which for a fenced write
                        ;; is create-if-absent.
-                       ;;
-                       ;; THIS ASSUMES ONE IN-FLIGHT FENCED WRITE PER KEY PER
-                       ;; BACKING, and that holds because konserve's `go-locked`
-                       ;; serialises per key on a store instance and RocksDB refuses
-                       ;; a second open of the same directory, so there is exactly
-                       ;; one such instance. Break either and the entry is wrong
-                       ;; rather than missing: a second reader would overwrite it,
-                       ;; and the first writer would then fence against a revision
-                       ;; it never read. Measured, by forcing that state with
-                       ;; independent lock registries over one backing: 55 of 60
-                       ;; increments survived. The assumption is doing real work, so
-                       ;; it is written down rather than left implicit.
-                         (let [cache (:read-cache store)
-                               read (get @cache key ::absent)
-                               check (cond
-                                       (= ::absent read) (fences [[rk-meta nil]])
-                                       (= :raw (:source read)) (fences [[(:key read) (:bytes read)]])
-                                       :else (let [{:keys [key bytes converted]} read
-                                                   ^bytes converted converted]
-                                               (fn [current]
-                                                 (let [^bytes lv (current key)
-                                                       ^bytes rm (current rk-meta)]
-                                                   (or (and (Arrays/equals lv ^bytes bytes) (nil? rm))
-                                                       (and (nil? lv) (some? converted)
-                                                            (Arrays/equals rm converted)))))))]
-                           (try
-                             (when-not (write-fenced! store check puts (legacy-deletes store [key]))
-                               (throw (ex-info (str "Conditional write rejected: the stored metadata is "
-                                                    "not the one this write was derived from.")
-                                               {:type :konserve/revision-mismatch
-                                                :key key
-                                                :expected expected-revision})))
-                             (finally
-                             ;; Whatever happened, this read is spent.
-                               (swap! cache dissoc key))))
+                         (when-not (write-fenced! store
+                                                  (unchanged-since (some-> (:fence-cell env) deref) rk-meta)
+                                                  puts (legacy-deletes store [key]))
+                           (throw (ex-info (str "Conditional write rejected: the stored metadata is "
+                                                "not the one this write was derived from.")
+                                           {:type :konserve/revision-mismatch
+                                            :key key
+                                            :expected expected-revision})))
                        ;; One write, like the fenced one: as two puts, a delete
                        ;; between them (`multi-dissoc` takes no per-key lock), or
                        ;; a crash, left a value without its metadata.
@@ -771,7 +759,7 @@
                  :path path}))
     (reset! (:db backing) rdb)))
 
-(defrecord RocksDBStore [path db read-cache legacy? meta-decoder]
+(defrecord RocksDBStore [path db legacy? meta-decoder]
   ;; RocksDB evaluates the comparison — a fenced write runs inside an
   ;; optimistic transaction whose commit fails if anyone wrote a compared key in
   ;; between. konserve adds no mechanism of its own: no sidecar, no lock.
@@ -796,16 +784,9 @@
                 (go-try- (write! this [] (into [(encode-key store-key)
                                                 (encode-key (str store-key ".meta"))]
                                                (legacy-deletes this [store-key]))))))
-  ;; A miss also drops any fenced read remembered for the key. A fenced
-  ;; create-if-absent never reads (konserve probes here, finds nothing, and
-  ;; goes straight to `-sync`), so an entry left by an earlier fenced read
-  ;; that never reached `-sync` (the read threw, or konserve's revision check
-  ;; refused it) would make it fence on stale bytes. konserve's per-key lock
-  ;; keeps this from racing the fenced operation it belongs to.
   (-blob-exists? [this store-key env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (or (blob-exists? this store-key)
-                             (do (swap! read-cache dissoc store-key) false)))))
+                (go-try- (blob-exists? this store-key))))
   ;; A copy of an absent key leaves `to` absent. Under nippy this put a frozen
   ;; nil, which read back as absent too. Only the value is copied, as before.
   ;;
@@ -880,6 +861,24 @@
                            (let [{ks :keys next-cursor :cursor} (key-page this cursor 1000)
                                  acc (into acc ks)]
                              (if next-cursor (recur next-cursor acc) acc))))))
+
+  ;; The deletes of `-delete-blob`, in a transaction that commits only while the
+  ;; metadata entry is the one the operation read. A refusal does not tell
+  ;; whether the key changed or is gone, so `:actual` is left out.
+  PConditionalDeleteBackingStore
+  (-delete-blob-if-unchanged [this store-key env]
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try- (let [read @(:fence-cell env)
+                               rk-meta (encode-key (str store-key ".meta"))]
+                           (when-not (and read
+                                          (write-fenced! this (unchanged-since read rk-meta) []
+                                                         (into [(encode-key store-key) rk-meta]
+                                                               (legacy-deletes this [store-key]))))
+                             (throw (ex-info (str "Conditional delete rejected: the stored metadata is "
+                                                  "not the one this delete was derived from.")
+                                             {:type :konserve/revision-mismatch
+                                              :key store-key
+                                              :expected (:expected-revision env)})))))))
 
   ;; One page of what `-keys` lists, so `konserve.gc/sweep!` reads key
   ;; metadata a page at a time. Batch deletion needs nothing here: konserve
@@ -1063,7 +1062,7 @@
   spelling look supported; removed."
   [path & {:keys [opts config] :as params}]
   (let [complete-opts (merge {:sync? true} opts)
-        backing (RocksDBStore. path (atom nil) (atom {}) (atom false) (atom nil))
+        backing (RocksDBStore. path (atom nil) (atom false) (atom nil))
         store-config (merge {:default-serializer :FressianSerializer
                              :buffer-size        (* 1024 1024)}
                             (dissoc params :opts :config)
@@ -1088,7 +1087,7 @@
 
 (defn delete-rocksdb-store [path & {:keys [opts]}]
   (let [complete-opts (merge {:sync? true} opts)
-        backing (RocksDBStore. path (atom nil) (atom {}) (atom false) (atom nil))]
+        backing (RocksDBStore. path (atom nil) (atom false) (atom nil))]
     (-delete-store backing complete-opts)))
 
 (defn release-rocksdb [store]
