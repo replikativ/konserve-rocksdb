@@ -41,6 +41,10 @@ This backend supports multi-key operations (`multi-assoc`, `multi-get`, `multi-d
 | `multi-get` | multiGetAsList | Efficient bulk read |
 | `multi-dissoc` | WriteBatch | Atomic |
 
+### Conditional Deletes
+
+`k/dissoc` with `:expected-revision` deletes a key only if it still has that revision. The metadata entry is compared, and both entries are deleted, in one optimistic transaction, like a conditional write. `konserve.gc/sweep!` uses it, with one transaction per deleted key, to keep a key that is written again after the sweep listed it.
+
 ### Storage Format
 
 Data is stored in two keys per entry (`key` for value, `key.meta` for header/metadata). This enables efficient metadata-only reads for garbage collection while using `multiGetAsList` to fetch both in a single call for full reads.

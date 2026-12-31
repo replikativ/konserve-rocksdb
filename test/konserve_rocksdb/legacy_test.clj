@@ -315,6 +315,20 @@
               "the revision read from the legacy entry is spent")))
       (is (zero? (legacy-count dir)) "the fenced write deleted the legacy entries")
       (finally (delete-tree dir))))
+  (testing "a conditional delete compares the legacy entry and deletes it"
+    (let [dir (temp-dir)]
+      (try
+        (let [[e] (current-entries dir :c [1])]
+          (make-legacy! dir :c [[:released e]]))
+        (with-store [store dir]
+          (let [r (k/revision store :c sync)]
+            (is (= :konserve/revision-mismatch
+                   (try (k/dissoc store :c (assoc sync :expected-revision (str r "-other")))
+                        (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+            (is (true? (k/dissoc store :c (assoc sync :expected-revision r))))
+            (is (false? (k/exists? store :c sync)))))
+        (is (zero? (legacy-count dir)))
+        (finally (delete-tree dir)))))
   (testing "a write landing between the read of a legacy entry and the fenced write fails it"
     (let [dir (temp-dir)]
       (try
@@ -323,7 +337,7 @@
         (with-store [store dir]
           (let [backing (:backing store)
                 sk (key->store-key :c)
-                env (assoc sync :expected-revision 1)
+                env (assoc sync :expected-revision 1 :fence-cell (atom nil))
                 reader (layout/-create-blob backing sk sync)
                 header (layout/-read-header reader env)
                 meta (layout/-read-meta reader 0 sync)]
@@ -649,7 +663,7 @@
       (with-store [store dir]
         (let [backing (:backing store)
               sk (key->store-key :c)
-              env (assoc sync :expected-revision 1)
+              env (assoc sync :expected-revision 1 :fence-cell (atom nil))
               reader (layout/-create-blob backing sk sync)
               header (layout/-read-header reader env)
               meta (layout/-read-meta reader 0 sync)]
@@ -770,7 +784,7 @@
         ;; A fenced read of :z, whose write never comes (it threw, or
         ;; konserve's revision check refused it).
         (layout/-read-header (layout/-create-blob (:backing store) (key->store-key :z) sync)
-                             (assoc sync :expected-revision 1))
+                             (assoc sync :expected-revision 1 :fence-cell (atom nil)))
         (k/dissoc store :z sync)
         (k/assoc store :z 2 (assoc sync :expected-revision k/absent))
         (is (= 2 (k/get store :z nil sync))))
