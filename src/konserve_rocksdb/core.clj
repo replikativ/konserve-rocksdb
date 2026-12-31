@@ -866,6 +866,7 @@
   ;; metadata entry is the one the operation read. A refusal does not tell
   ;; whether the key changed or is gone, so `:actual` is left out.
   PConditionalDeleteBackingStore
+  (-conditional-delete? [_] true)
   (-delete-blob-if-unchanged [this store-key env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (let [read @(:fence-cell env)
